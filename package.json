@@ -1,0 +1,22 @@
+{
+  "name": "ninho",
+  "version": "0.1.0",
+  "description": "Agent harness 100% otimizado para os modelos e a API da Maritaca AI (Bun + TypeScript).",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "ninho": "./src/index.ts"
+  },
+  "scripts": {
+    "start": "bun run src/index.ts",
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit"
+  },
+  "dependencies": {
+    "openai": "^6.0.0"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.6.0"
+  }
+}

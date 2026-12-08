@@ -1,0 +1,241 @@
+/**
+ * Ninho — configuração.
+ *
+ * Precedência (menor → maior):
+ *   defaults < global (~/.ninho/config.json) < projeto (<cwd>/.ninho/config.json)
+ *   < env (MARITACA_*, NINHO_*) < overrides de CLI.
+ *
+ * Regra de segurança: `apiKey` nunca deve ser serializada em logs, dumps ou
+ * telemetria. Use `redactConfig` em qualquer ponto que exponha o config.
+ */
+
+import { mkdirSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { resolve as resolvePath } from 'node:path';
+import type {
+  HarnessProfile,
+  MaritacaModel,
+  ReasoningContext,
+  ReasoningEffort,
+  ReasoningSummaryMode,
+  TrustMode,
+} from './types.ts';
+
+export const MARITACA_DEFAULT_BASE_URL = 'https://chat.maritaca.ai/api';
+
+export interface NinhoConfig {
+  /** Chave da API Maritaca. NUNCA logar/serializar — ver `redactConfig`. */
+  apiKey: string;
+  baseUrl: string;
+  model: MaritacaModel;
+  reasoningEffort: ReasoningEffort;
+  reasoningSummary: ReasoningSummaryMode;
+  reasoningContext: ReasoningContext;
+  trust: TrustMode;
+  profile: HarnessProfile;
+  /** Timeout padrão de shell em segundos (o modelo pode passar 1..86400). */
+  defaultTimeoutS: number;
+  /** Limite de caracteres da saída de shell antes de offload para disco. */
+  maxOutputChars: number;
+  /** Diretório de sessões, relativo ao workspace. */
+  sessionsDir: string;
+}
+
+export const DEFAULT_CONFIG: NinhoConfig = {
+  apiKey: '',
+  baseUrl: MARITACA_DEFAULT_BASE_URL,
+  model: 'S5',
+  reasoningEffort: 'xhigh',
+  reasoningSummary: 'auto',
+  reasoningContext: 'all_turns',
+  trust: 'ask',
+  profile: 'freehand',
+  defaultTimeoutS: 120,
+  maxOutputChars: 16000,
+  sessionsDir: '.ninho/sessions',
+};
+
+/** Subconjunto do config aceito nos arquivos `config.json`. */
+export type ConfigFile = Partial<
+  Pick<
+    NinhoConfig,
+    | 'apiKey'
+    | 'baseUrl'
+    | 'model'
+    | 'reasoningEffort'
+    | 'reasoningSummary'
+    | 'reasoningContext'
+    | 'trust'
+    | 'profile'
+    | 'defaultTimeoutS'
+    | 'maxOutputChars'
+    | 'sessionsDir'
+  >
+>;
+
+/** Overrides de CLI (flags `--model`, `--effort`, `--trust`, `--profile`, …). */
+export type ConfigOverrides = Partial<Omit<NinhoConfig, 'apiKey'>> & { apiKey?: string };
+
+const EFFORTS: ReasoningEffort[] = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const CONTEXTS: ReasoningContext[] = ['all_turns', 'current_turn'];
+const SUMMARIES: ReasoningSummaryMode[] = ['concise', 'detailed', 'auto'];
+const TRUSTS: TrustMode[] = ['ask', 'full'];
+const PROFILES: HarnessProfile[] = ['freehand', 'guided'];
+
+function firstDefined<T>(...values: Array<T | undefined>): T | undefined {
+  for (const v of values) {
+    if (v !== undefined) return v;
+  }
+  return undefined;
+}
+
+function pickEnum<T extends string>(value: unknown, allowed: readonly T[]): T | undefined {
+  if (typeof value === 'string' && (allowed as readonly string[]).includes(value)) {
+    return value as T;
+  }
+  return undefined;
+}
+
+function pickInt(value: unknown, min: number, max: number): number | undefined {
+  if (typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max) {
+    return value;
+  }
+  return undefined;
+}
+
+/**
+ * Lê e valida um arquivo de config JSON. Chaves desconhecidas são ignoradas;
+ * valores inválidos são ignorados silenciosamente (a camada de baixo prevalece).
+ */
+export function parseConfigFile(raw: unknown): ConfigFile {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const obj = raw as Record<string, unknown>;
+  const out: ConfigFile = {};
+  const apiKey = firstDefined(obj['apiKey'], obj['api_key']);
+  if (typeof apiKey === 'string' && apiKey.length > 0) out.apiKey = apiKey;
+  if (typeof obj['baseUrl'] === 'string' && obj['baseUrl'].length > 0) out.baseUrl = obj['baseUrl'];
+  const model = obj['model'];
+  if (typeof model === 'string' && model.length > 0) out.model = model;
+  const effort = pickEnum(obj['reasoningEffort'] ?? obj['effort'], EFFORTS);
+  if (effort !== undefined) out.reasoningEffort = effort;
+  const summary = pickEnum(obj['reasoningSummary'] ?? obj['summary'], SUMMARIES);
+  if (summary !== undefined) out.reasoningSummary = summary;
+  const context = pickEnum(obj['reasoningContext'] ?? obj['context'], CONTEXTS);
+  if (context !== undefined) out.reasoningContext = context;
+  const trust = pickEnum(obj['trust'], TRUSTS);
+  if (trust !== undefined) out.trust = trust;
+  const profile = pickEnum(obj['profile'], PROFILES);
+  if (profile !== undefined) out.profile = profile;
+  const timeout = pickInt(obj['defaultTimeoutS'] ?? obj['timeoutS'], 1, 86400);
+  if (timeout !== undefined) out.defaultTimeoutS = timeout;
+  const maxChars = pickInt(obj['maxOutputChars'], 1000, 10_000_000);
+  if (maxChars !== undefined) out.maxOutputChars = maxChars;
+  if (typeof obj['sessionsDir'] === 'string' && obj['sessionsDir'].length > 0) {
+    out.sessionsDir = obj['sessionsDir'];
+  }
+  return out;
+}
+
+function readConfigFileIfExists(path: string): ConfigFile {
+  try {
+    return parseConfigFile(JSON.parse(readFileSync(path, 'utf8')));
+  } catch {
+    return {};
+  }
+}
+
+function envToConfig(env: NodeJS.ProcessEnv): ConfigFile {
+  const out: ConfigFile = {};
+  if (typeof env['MARITACA_API_KEY'] === 'string' && env['MARITACA_API_KEY']!.length > 0) {
+    out.apiKey = env['MARITACA_API_KEY']!;
+  }
+  const baseUrl = env['MARITACA_BASE_URL'];
+  if (typeof baseUrl === 'string' && baseUrl.length > 0) out.baseUrl = baseUrl;
+  const model = env['NINHO_MODEL'];
+  if (typeof model === 'string' && model.length > 0) out.model = model;
+  const effort = pickEnum(env['NINHO_EFFORT'], EFFORTS);
+  if (effort !== undefined) out.reasoningEffort = effort;
+  const trust = pickEnum(env['NINHO_TRUST'], TRUSTS);
+  if (trust !== undefined) out.trust = trust;
+  const profile = pickEnum(env['NINHO_PROFILE'], PROFILES);
+  if (profile !== undefined) out.profile = profile;
+  return out;
+}
+
+export interface LoadConfigOptions {
+  /** Diretório do workspace (procura `<workspace>/.ninho/config.json`). */
+  cwd?: string;
+  /** Sobrescreve o diretório home nos testes (default: `os.homedir()`). */
+  homeDir?: string;
+  /** Ambiente a ler (default: `process.env`). */
+  env?: NodeJS.ProcessEnv;
+  overrides?: ConfigOverrides;
+}
+
+/**
+ * Monta o config efetivo aplicando a cadeia completa de precedência.
+ * Retorna `null` no lugar de `apiKey` quando nenhuma chave foi encontrada
+ * — o config resultante é válido, mas não autenticado.
+ */
+export function loadConfig(options: LoadConfigOptions = {}): NinhoConfig {
+  const cwd = options.cwd ?? process.cwd();
+  const home = options.homeDir ?? homedir();
+  const env = options.env ?? process.env;
+
+  const globalFile = readConfigFileIfExists(`${home}/.ninho/config.json`);
+  const projectFile = readConfigFileIfExists(`${cwd}/.ninho/config.json`);
+  const envFile = envToConfig(env);
+  const overrides = parseConfigFile(options.overrides) as ConfigFile;
+
+  const merged: ConfigFile = {
+    ...globalFile,
+    ...projectFile,
+    ...envFile,
+    ...overrides,
+  };
+
+  return {
+    ...DEFAULT_CONFIG,
+    ...merged,
+    apiKey: merged.apiKey ?? '',
+  };
+}
+
+/**
+ * Copia o config com a `apiKey` substituída por marcador — obrigatório antes
+ * de qualquer serialização/log do config.
+ */
+export function redactConfig(config: NinhoConfig): NinhoConfig & { apiKey: string } {
+  return {
+    ...config,
+    apiKey: config.apiKey.length > 0 ? '[REDACTED]' : '',
+  };
+}
+
+/**
+ * Resolve o modelo efetivo dado o sufixo BR-SP: `--br-sp` troca o modelo para
+ * a variante `-br-sp` (+30%) com inferência 100% no Brasil. Modelos sem
+ * variante `-br-sp` documentada (ex.: `sabia-4`) não são alterados.
+ */
+export function resolveEffectiveModel(model: MaritacaModel, brSp: boolean): MaritacaModel {
+  if (!brSp) return model;
+  if (typeof model !== 'string' || model.endsWith('-br-sp')) return model;
+  if (model === 'S5' || model === 'S5-nano' || model === 'sabia-4-thinking') {
+    return `${model}-br-sp`;
+  }
+  return model;
+}
+
+/**
+ * Garante que `.ninho/sessions/<sessionId>` exista dentro do workspace e
+ * retorna o caminho absoluto. Nomes de sessão são validados para impedir
+ * path traversal.
+ */
+export function ensureSessionDir(workspaceDir: string, sessionId: string): string {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(sessionId)) {
+    throw new Error(`ID de sessão inválido: ${JSON.stringify(sessionId)}`);
+  }
+  const dir = resolvePath(workspaceDir, '.ninho', 'sessions', sessionId);
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}

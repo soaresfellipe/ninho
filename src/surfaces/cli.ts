@@ -1,0 +1,527 @@
+/**
+ * Ninho — superfície CLI/TUI.
+ *
+ * Comandos:
+ *   ninho                    → REPL interativo com streaming (TUI mínima)
+ *   ninho run "<prompt>"     → modo headless (risco alto negado sob --trust ask)
+ *   ninho doctor             → diagnóstico de ambiente (nunca imprime a chave)
+ *
+ * Flags: --model --effort --context --trust <ask|full> --br-sp --flex
+ *        --session <id> --cwd <dir> --max-steps <n> --json
+ */
+
+import { createInterface } from 'node:readline/promises';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import {
+  loadConfig,
+  redactConfig,
+  resolveEffectiveModel,
+  type ConfigOverrides,
+} from '../config.ts';
+import { MaritacaClient } from '../provider/maritaca.ts';
+import { createLocalHand } from '../hands/index.ts';
+import { AgentSession, DEFAULT_MAX_STEPS } from '../runtime/loop.ts';
+import type {
+  ApprovalPromptFn,
+  Hand,
+  ReasoningContext,
+  ReasoningEffort,
+  ReasoningSummaryPart,
+  TrustMode,
+} from '../types.ts';
+
+export const CLI_HELP = `ninho — agent harness Maritaca AI (Freehand)
+
+Uso:
+  ninho                        REPL interativo (streaming de raciocínio + texto)
+  ninho run "<prompt>"         executa uma tarefa até o fim (headless) e sai
+  ninho doctor                 diagnostica o ambiente (bun, shell, config, chave)
+
+Flags:
+  --model <nome>        modelo inicial (padrão: S5)
+  --effort <nível>      esforço de raciocínio (none|minimal|low|medium|high|xhigh|max)
+  --context <modo>      raciocínio no contexto (all_turns|current_turn)
+  --trust <modo>        ask (padrão: confirma risco alto) | full
+  --br-sp               usa a variante -br-sp (+30%, inferência no Brasil)
+  --flex                service_tier flex (-50%, pode enfileirar)
+  --session <id>        id da sessão (retoma com o mesmo id)
+  --cwd <dir>           diretório de trabalho do agente
+  --max-steps <n>       limite de passos por turno (padrão: ${DEFAULT_MAX_STEPS})
+  --json                (run) saída final em JSON
+
+No REPL: /effort /model /context /trust /status /help /exit (/quit)`;
+
+export class CliUsageError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CliUsageError';
+  }
+}
+
+export interface ParsedCli {
+  command: 'chat' | 'run' | 'doctor';
+  prompt?: string | undefined;
+  model?: string | undefined;
+  effort?: string | undefined;
+  context?: string | undefined;
+  trust?: string | undefined;
+  brSp?: boolean | undefined;
+  flex?: boolean | undefined;
+  session?: string | undefined;
+  cwd?: string | undefined;
+  maxSteps?: number | undefined;
+  json?: boolean | undefined;
+}
+
+export function parseCliArgs(argv: readonly string[]): ParsedCli {
+  const parsed: ParsedCli = { command: 'chat' };
+  const positionals: string[] = [];
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === undefined) continue;
+    const value = (): string | undefined => {
+      const v = argv[i + 1];
+      if (v === undefined) throw new CliUsageError(`Flag ${arg} exige um valor.`);
+      i += 1;
+      return v;
+    };
+    switch (arg) {
+      case '--model':
+        parsed.model = value();
+        break;
+      case '--effort':
+        parsed.effort = value();
+        break;
+      case '--context':
+        parsed.context = value();
+        break;
+      case '--trust':
+        parsed.trust = value();
+        break;
+      case '--br-sp':
+        parsed.brSp = true;
+        break;
+      case '--flex':
+        parsed.flex = true;
+        break;
+      case '--session':
+        parsed.session = value();
+        break;
+      case '--cwd':
+        parsed.cwd = value();
+        break;
+      case '--max-steps': {
+        const raw = value();
+        const n = Number(raw);
+        if (!Number.isInteger(n) || n < 1) {
+          throw new CliUsageError(`--max-steps deve ser um inteiro >= 1 (recebido: ${raw}).`);
+        }
+        parsed.maxSteps = n;
+        break;
+      }
+      case '--json':
+        parsed.json = true;
+        break;
+      case '--help':
+      case '-h':
+        throw new CliUsageError(CLI_HELP);
+      default:
+        if (arg.startsWith('-')) {
+          throw new CliUsageError(`Flag desconhecida: ${arg}. Use --help para ver as opções.`);
+        }
+        positionals.push(arg);
+        break;
+    }
+  }
+
+  const first = positionals[0];
+  if (first === undefined || first === '') {
+    parsed.command = 'chat';
+    return parsed;
+  }
+  if (first === 'run') {
+    const prompt = positionals.slice(1).join(' ').trim();
+    if (prompt.length === 0) {
+      throw new CliUsageError('Uso: ninho run "<prompt>"');
+    }
+    parsed.command = 'run';
+    parsed.prompt = prompt;
+    return parsed;
+  }
+  if (first === 'doctor') {
+    parsed.command = 'doctor';
+    return parsed;
+  }
+  throw new CliUsageError(`Comando desconhecido: ${first}. Use "ninho", "ninho run" ou "ninho doctor".`);
+}
+
+// ---------------------------------------------------------------------------
+// Slash commands (REPL)
+// ---------------------------------------------------------------------------
+
+export const EFFORT_CHOICES: readonly ReasoningEffort[] = [
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+];
+export const CONTEXT_CHOICES: readonly ReasoningContext[] = ['all_turns', 'current_turn'];
+export const TRUST_CHOICES: readonly TrustMode[] = ['ask', 'full'];
+
+export const SLASH_COMMANDS = ['/effort', '/model', '/context', '/trust', '/status', '/help', '/exit', '/quit'];
+
+/** Aplica um comando slash; `{ handled: false }` quando a linha é prompt normal. */
+export function applySlashCommand(
+  session: AgentSession,
+  line: string,
+): { handled: boolean; output?: string | undefined } {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('/')) return { handled: false };
+
+  const [rawCmd, ...rest] = trimmed.split(/\s+/);
+  const cmd = rawCmd ?? '';
+  const arg = rest.join(' ').trim();
+
+  switch (cmd) {
+    case '/effort': {
+      if (arg === '') {
+        return { handled: true, output: `effort atual: ${session.currentEffort}. Opções: ${EFFORT_CHOICES.join(', ')}` };
+      }
+      if (!(EFFORT_CHOICES as readonly string[]).includes(arg)) {
+        return { handled: true, output: `effort inválido: ${arg}. Opções: ${EFFORT_CHOICES.join(', ')}` };
+      }
+      session.setEffort(arg as ReasoningEffort);
+      return { handled: true, output: `effort alterado para ${session.currentEffort}.` };
+    }
+    case '/model': {
+      if (arg === '') {
+        return { handled: true, output: `model atual: ${session.currentModel}. Uso: /model S5-nano` };
+      }
+      session.setModel(arg);
+      return { handled: true, output: `model alterado para ${session.currentModel}.` };
+    }
+    case '/context': {
+      if (arg === '') {
+        return { handled: true, output: `context atual: ${session.currentContext}. Opções: ${CONTEXT_CHOICES.join(', ')}` };
+      }
+      if (!(CONTEXT_CHOICES as readonly string[]).includes(arg)) {
+        return { handled: true, output: `context inválido: ${arg}. Opções: ${CONTEXT_CHOICES.join(', ')}` };
+      }
+      session.setContext(arg as ReasoningContext);
+      return { handled: true, output: `context alterado para ${session.currentContext}.` };
+    }
+    case '/trust': {
+      if (arg === '') {
+        return { handled: true, output: `trust atual: ${session.currentTrust}. Opções: ${TRUST_CHOICES.join(', ')}` };
+      }
+      if (!(TRUST_CHOICES as readonly string[]).includes(arg)) {
+        return { handled: true, output: `trust inválido: ${arg}. Opções: ${TRUST_CHOICES.join(', ')}` };
+      }
+      session.setTrust(arg as TrustMode);
+      return { handled: true, output: `trust alterado para ${session.currentTrust}.` };
+    }
+    case '/status': {
+      const totals = session.meter.totals;
+      return {
+        handled: true,
+        output:
+          `model=${session.currentModel} effort=${session.currentEffort} context=${session.currentContext} ` +
+          `trust=${session.currentTrust} turnos=${totals.turns} custo=R$ ${totals.costBrl.toFixed(4)} ` +
+          `in=${totals.inputTokens} out=${totals.outputTokens}\n${session.meterLine()}`,
+      };
+    }
+    case '/help':
+      return { handled: true, output: `Comandos: ${SLASH_COMMANDS.join(' ')}` };
+    case '/exit':
+    case '/quit':
+      return { handled: true, output: '__EXIT__' };
+    default:
+      return {
+        handled: true,
+        output: `Comando desconhecido: ${cmd}. Comandos: ${SLASH_COMMANDS.join(' ')}`,
+      };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Doctor
+// ---------------------------------------------------------------------------
+
+export interface DoctorChecks {
+  bunVersion: string | null;
+  shellName: string;
+  shellPath: string | null;
+  globalConfigExists: boolean;
+  projectConfigExists: boolean;
+  apiKeyConfigured: boolean;
+  baseUrl: string;
+  model: string;
+  effort: string;
+  trust: string;
+  profile: string;
+}
+
+/** Relatório determinístico do doctor (testável sem ambiente real). */
+export function buildDoctorReport(checks: DoctorChecks): string {
+  const lines: string[] = [];
+  lines.push(`bun: ${checks.bunVersion ?? 'AUSENTE (requer Bun 1.4+)'}`);
+  lines.push(
+    `shell (${checks.shellName}): ${checks.shellPath ?? 'NÃO ENCONTRADO no PATH'}`,
+  );
+  lines.push(`config global (~/.ninho/config.json): ${checks.globalConfigExists ? 'presente' : 'ausente'}`);
+  lines.push(`config projeto (<cwd>/.ninho/config.json): ${checks.projectConfigExists ? 'presente' : 'ausente'}`);
+  lines.push(`MARITACA_API_KEY configurada: ${checks.apiKeyConfigured ? 'sim' : 'NÃO (defina no ambiente ou .env)'}`);
+  lines.push(`modelo efetivo: ${checks.model} | effort: ${checks.effort} | trust: ${checks.trust} | perfil: ${checks.profile}`);
+  lines.push(`baseUrl: ${checks.baseUrl}`);
+  return lines.join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// Execução
+// ---------------------------------------------------------------------------
+
+export interface RunCliDeps {
+  /** Cliente injetado (testes offline); default: MaritacaClient real. */
+  client?: MaritacaClient | undefined;
+  /** Hand injetada (testes offline); default: pwsh/bash local. */
+  hand?: Hand | undefined;
+  env?: NodeJS.ProcessEnv | undefined;
+  cwd?: string | undefined;
+  homeDir?: string | undefined;
+  out?: NodeJS.WritableStream | undefined;
+  err?: NodeJS.WritableStream | undefined;
+  /** Interatividade forçada (testes); default: stdin é TTY. */
+  interactive?: boolean | undefined;
+}
+
+function write(stream: NodeJS.WritableStream, text: string): void {
+  stream.write(text);
+}
+
+function generateSessionId(): string {
+  const now = Date.now().toString(36);
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `s_${now}_${rand}`;
+}
+
+const DIM = '\u001b[2m';
+const RESET = '\u001b[0m';
+const CYAN = '\u001b[36m';
+
+async function createSession(
+  parsed: ParsedCli,
+  deps: RunCliDeps,
+  approvalPrompt?: ApprovalPromptFn | undefined,
+): Promise<AgentSession> {
+  const cwd = resolve(deps.cwd ?? parsed.cwd ?? process.cwd());
+  const overrides: ConfigOverrides = {
+    ...(parsed.model !== undefined ? { model: parsed.model } : {}),
+    ...(parsed.effort !== undefined ? { reasoningEffort: parsed.effort as ReasoningEffort } : {}),
+    ...(parsed.context !== undefined ? { reasoningContext: parsed.context as ReasoningContext } : {}),
+    ...(parsed.trust !== undefined ? { trust: parsed.trust as TrustMode } : {}),
+  };
+  const config = loadConfig({ cwd, ...(deps.homeDir !== undefined ? { homeDir: deps.homeDir } : {}), ...(deps.env !== undefined ? { env: deps.env } : {}), overrides });
+  const model = String(resolveEffectiveModel(config.model, parsed.brSp === true));
+  const effectiveConfig = { ...config, model };
+  const interactive = deps.interactive ?? process.stdin.isTTY === true;
+
+  const client =
+    deps.client ??
+    new MaritacaClient({ apiKey: effectiveConfig.apiKey, baseUrl: effectiveConfig.baseUrl });
+  const sessionId = parsed.session ?? generateSessionId();
+  const session = new AgentSession({
+    config: effectiveConfig,
+    workspaceDir: cwd,
+    sessionId,
+    client,
+    hand:
+      deps.hand ??
+      createLocalHand({
+        workspaceDir: cwd,
+        maxOutputChars: effectiveConfig.maxOutputChars,
+        defaultTimeoutS: effectiveConfig.defaultTimeoutS,
+      }),
+    interactive,
+    approvalPrompt,
+    maxSteps: parsed.maxSteps,
+    serviceTier: parsed.flex === true ? 'flex' : undefined,
+    callbacks: {
+      onTextDelta: (delta) => write(deps.out ?? process.stdout, delta),
+      onReasoningSummaryDelta: (delta) =>
+        write(deps.out ?? process.stdout, `${DIM}${delta}${RESET}`),
+      onToolCall: (info) => {
+        if (info.decision === 'deny') {
+          write(
+            deps.err ?? process.stderr,
+            `\n${CYAN}[ninho] bloqueado (${info.risk})${RESET}: ${info.command}\n`,
+          );
+        } else {
+          write(deps.out ?? process.stdout, `\n${CYAN}[ninho] $ ${info.command}${RESET}\n`);
+        }
+      },
+      onTurnEnd: (_telemetry, meterLine) => {
+        write(deps.out ?? process.stdout, `\n${meterLine}\n`);
+      },
+    },
+  });
+  return session;
+}
+
+/** REPL interativo. */
+async function runChat(parsed: ParsedCli, deps: RunCliDeps): Promise<number> {
+  const out = deps.out ?? process.stdout;
+  const rl = createInterface({ input: process.stdin });
+
+  const approvalPrompt: ApprovalPromptFn = async (request) => {
+    write(
+      out,
+      `\nAprovar comando de risco ${request.risk.toUpperCase()}?\n  ${request.command}\nMotivo: ${request.reason}\n[y/N] `,
+    );
+    const answer = (await rl.question('')).trim().toLowerCase();
+    return answer === 'y' || answer === 'yes' ? 'allow' : 'deny';
+  };
+
+  const session = await createSession(parsed, deps, approvalPrompt);
+  write(
+    out,
+    `ninho — sessão ${session.sessionId} (${session.currentModel}, effort ${session.currentEffort}, trust ${session.currentTrust})\n/effort /model /context /trust /status /help /exit — digite a tarefa e Enter.\n\n`,
+  );
+
+  try {
+    for (;;) {
+      write(out, 'ninho> ');
+      const line = (await rl.question('')).trim();
+      if (line.length === 0) continue;
+      const slash = applySlashCommand(session, line);
+      if (slash.handled) {
+        if (slash.output === '__EXIT__') break;
+        write(out, `${slash.output}\n`);
+        continue;
+      }
+      try {
+        await session.runTurn(line);
+      } catch (error) {
+        write(out, `[ninho] erro no turno: ${error instanceof Error ? error.message : String(error)}\n`);
+      }
+    }
+  } finally {
+    rl.close();
+    session.store.appendEvent({ type: 'session_end', reason: 'user' });
+  }
+  return 0;
+}
+
+/** Modo headless: uma tarefa até o fim. */
+async function runHeadless(parsed: ParsedCli, deps: RunCliDeps): Promise<number> {
+  const out = deps.out ?? process.stdout;
+  const err = deps.err ?? process.stderr;
+  const session = await createSession(parsed, { ...deps, interactive: false });
+  const prompt = parsed.prompt ?? '';
+
+  try {
+    const result = await session.runTurn(prompt);
+    if (parsed.json === true) {
+      const summaryReasoning = (session.transcript.items as unknown[])
+        .filter((item) => (item as { type?: string }).type === 'reasoning')
+        .flatMap((item) => (item as { summary?: ReasoningSummaryPart[] }).summary ?? [])
+        .map((part) => (typeof part.text === 'string' ? part.text : ''))
+        .filter((t) => t.length > 0)
+        .at(-1);
+      write(
+        out,
+        `${JSON.stringify(
+          {
+            sessionId: session.sessionId,
+            finalText: result.finalText,
+            steps: result.steps,
+            usage: result.telemetry.usage,
+            cost: result.telemetry.cost,
+            meterLine: result.meterLine,
+            ...(summaryReasoning !== undefined ? { lastReasoningSummary: summaryReasoning } : {}),
+          },
+          null,
+          2,
+        )}\n`,
+      );
+    } else {
+      write(out, `\n${result.finalText}\n${result.meterLine}\n`);
+    }
+    session.store.appendEvent({ type: 'session_end', reason: 'complete' });
+    return 0;
+  } catch (error) {
+    write(err, `[ninho] erro: ${error instanceof Error ? error.message : String(error)}\n`);
+    session.store.appendEvent({ type: 'session_end', reason: 'crash' });
+    return 1;
+  }
+}
+
+/** Diagnóstico de ambiente. */
+async function runDoctor(parsed: ParsedCli, deps: RunCliDeps): Promise<number> {
+  const out = deps.out ?? process.stdout;
+  const cwd = resolve(deps.cwd ?? parsed.cwd ?? process.cwd());
+  const home = deps.homeDir ?? homedir();
+  const env = deps.env ?? process.env;
+
+  const bunVersion = typeof Bun !== 'undefined' ? Bun.version : null;
+  const shellName = process.platform === 'win32' ? 'pwsh' : 'bash';
+  const shellPath = typeof Bun !== 'undefined' && typeof Bun.which === 'function' ? Bun.which(shellName) : null;
+
+  const config = loadConfig({
+    cwd,
+    ...(deps.homeDir !== undefined ? { homeDir: deps.homeDir } : {}),
+    ...(deps.env !== undefined ? { env: deps.env } : {}),
+  });
+  const model = String(resolveEffectiveModel(config.model, parsed.brSp === true));
+
+  const report = buildDoctorReport({
+    bunVersion,
+    shellName,
+    shellPath,
+    globalConfigExists: existsSync(join(home, '.ninho', 'config.json')),
+    projectConfigExists: existsSync(join(cwd, '.ninho', 'config.json')),
+    apiKeyConfigured: config.apiKey.length > 0,
+    baseUrl: config.baseUrl,
+    model,
+    effort: config.reasoningEffort,
+    trust: config.trust,
+    profile: config.profile,
+  });
+  write(out, `${report}\n`);
+  // Segurança: a chave NUNCA é impressa — apenas o booleano acima.
+  void redactConfig(config);
+  void env;
+  return 0;
+}
+
+/** Ponto de entrada da CLI. Retorna o código de saída do processo. */
+export async function runCli(argv: readonly string[], deps: RunCliDeps = {}): Promise<number> {
+  let parsed: ParsedCli;
+  try {
+    parsed = parseCliArgs(argv);
+  } catch (error) {
+    const message = error instanceof CliUsageError ? error.message : String(error);
+    write(deps.err ?? process.stderr, `${message}\n`);
+    return error instanceof CliUsageError && error.message === CLI_HELP ? 0 : 2;
+  }
+
+  try {
+    switch (parsed.command) {
+      case 'doctor':
+        return await runDoctor(parsed, deps);
+      case 'run':
+        return await runHeadless(parsed, deps);
+      case 'chat':
+      default:
+        return await runChat(parsed, deps);
+    }
+  } catch (error) {
+    write(deps.err ?? process.stderr, `[ninho] erro fatal: ${error instanceof Error ? error.message : String(error)}\n`);
+    return 1;
+  }
+}
