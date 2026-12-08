@@ -147,3 +147,65 @@ describe('SessionMeter — acumulação e descontos', () => {
     expect(telemetry.usage.output_tokens_details?.reasoning_tokens).toBe(0);
   });
 });
+
+describe('SessionMeter.recordToolCost — tools nativas via ponte', () => {
+  test('custo da ponte soma em totals.costBrl e aparece na linha de status', () => {
+    const meter = new SessionMeter({ model: 'S5' });
+    meter.recordTurn({ usage: usage(10_000, 0, 1_000, 500), durationMs: 2_000, now: DAY_BRT });
+    const turnOnly = meter.totals.costBrl;
+
+    const tool = meter.recordToolCost({
+      operation: 'data_ocean',
+      model: 'sabia-4-thinking',
+      costBrl: 0.35,
+      usage: usage(40_000, 0, 8_000, 6_000),
+    });
+    expect(tool.costBrl).toBeCloseTo(0.35, 10);
+
+    const totals = meter.totals;
+    expect(totals.toolCalls).toBe(1);
+    expect(totals.toolCostBrl).toBeCloseTo(0.35, 10);
+    expect(totals.costBrl).toBeCloseTo(turnOnly + 0.35, 10);
+    // Tokens da tool entram nos totais agregados…
+    expect(totals.inputTokens).toBe(50_000);
+    expect(totals.outputTokens).toBe(9_000);
+    // …mas NÃO contam como turno de API.
+    expect(totals.turns).toBe(1);
+    expect(meter.formatStatusLine()).toContain('R$');
+  });
+
+  test('sem costBrl explícito, deriva do usage pelo modelo informado', () => {
+    const meter = new SessionMeter({ model: 'S5' });
+    const derived = meter.recordToolCost({
+      operation: 'search',
+      model: 'S5',
+      usage: usage(1_000_000, 0, 100_000, 0),
+    });
+    // 1M×0.5/M + 100k×2.5/M = 0.5 + 0.25
+    expect(derived.costBrl).toBeCloseTo(0.75, 10);
+    expect(meter.totals.toolCostBrl).toBeCloseTo(0.75, 10);
+  });
+
+  test('cache hit de OCR (cached: true) custa R$ 0 e não soma tokens', () => {
+    const meter = new SessionMeter({ model: 'S5' });
+    meter.recordToolCost({
+      operation: 'ocr',
+      cached: true,
+      costBrl: 0.99, // custo informado é IGNORADO em cache hit
+      usage: usage(5_000, 0, 500, 0),
+    });
+    const totals = meter.totals;
+    expect(totals.toolCostBrl).toBe(0);
+    expect(totals.costBrl).toBe(0);
+    expect(totals.toolCalls).toBe(1);
+    expect(totals.inputTokens).toBe(0);
+  });
+
+  test('tools não alteram a última telemetria de turno', () => {
+    const meter = new SessionMeter({ model: 'S5' });
+    const telemetry = meter.recordTurn({ usage: usage(1_000, 0, 100, 0), durationMs: 100, now: DAY_BRT });
+    meter.recordToolCost({ operation: 'ocr', costBrl: 0.02 });
+    expect(meter.lastTurn?.turn).toBe(telemetry.turn);
+    expect(meter.lastTurn?.cost.totalCost).toBe(telemetry.cost.totalCost);
+  });
+});

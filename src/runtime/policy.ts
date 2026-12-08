@@ -213,7 +213,9 @@ const LOW_SEGMENT_PATTERNS: readonly RegExp[] = [
   /^bunx\s+tsc(?:\.cmd)?\s+--noemits?\b/i,
   /^pwsh\s+(?:--?v|--version)\b/i,
   /^git\s+(?:status|diff|log|branch|show|rev-parse|remote)\b/i,
-  /^ninho-(?:search|ocr|data-ocean|image)\b/i,
+  // Tools nativas da ponte: leitura/pesquisa (sem `--out` fora do workspace;
+  // `ninho-image` NÃO entra — grava arquivo de imagem, risco `medium`).
+  /^ninho-(?:search|ocr|data-ocean)\b/i,
 ];
 
 /** `env` solto imprime todo o ambiente; `printenv` idem. */
@@ -234,12 +236,18 @@ function isInsideWorkspace(candidate: string, workspaceDir: string): boolean {
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
+/** Flag `--out` das tools nativas `ninho-*` (destino de escrita explícito). */
+const OUT_FLAG = /--out(?:\s*[=]|\s+)\s*([^\s;&|]+)/gi;
+
 /**
  * Extrai alvos de escrita (tokens de caminho e destino de redirecionamento
- * `>`/`>>`) e devolve os que apontam para fora do workspace.
+ * `>`/`>>`) e devolve os que apontam para fora do workspace. A flag `--out`
+ * das tools `ninho-*` também conta como alvo de escrita.
  */
 function findOutsideWriteTargets(command: string, workspaceDir: string): string[] {
-  if (!WRITE_VERB.test(command) && !/(?:^|[^&])>{1,2}/.test(command)) return [];
+  if (!WRITE_VERB.test(command) && !/(?:^|[^&])>{1,2}/.test(command) && !/--out\b/i.test(command)) {
+    return [];
+  }
 
   const tokens = command
     .split(/[\s"';,()]+/)
@@ -248,6 +256,11 @@ function findOutsideWriteTargets(command: string, workspaceDir: string): string[
 
   // Destinos de redirecionamento (`echo x > caminho`), ignorando `2>&1`.
   for (const match of command.matchAll(/(?<![>&])>{1,2}\s*([^\s;&|]+)/g)) {
+    const target = match[1];
+    if (target !== undefined) tokens.push(target);
+  }
+  // Destino explícito de `--out` (ninho-ocr/ninho-image/ninho-search/…).
+  for (const match of command.matchAll(OUT_FLAG)) {
     const target = match[1];
     if (target !== undefined) tokens.push(target);
   }

@@ -160,7 +160,8 @@ export interface CalculateCostOptions {
 
 /** Custos de ferramentas server-side somados ao custo de tokens. */
 function toolCostBrl(details: TokenUsage['tool_execution_details']): number {
-  if (details === undefined) return 0;
+  // A API real devolve `null` (não `undefined`) quando nenhuma tool rodou.
+  if (details === undefined || details === null) return 0;
   let total = 0;
   if (details.web_searches !== undefined) {
     total += details.web_searches * TOOL_COSTS_BRL.webSearchPerSearch;
@@ -185,7 +186,8 @@ function toolCostBrl(details: TokenUsage['tool_execution_details']): number {
 
 /** Custos de OCR (`extraction_details`) somados ao custo de tokens. */
 function extractionCostBrl(details: TokenUsage['extraction_details']): number {
-  if (details === undefined) return 0;
+  // A API real devolve `null` quando não houve extração de documentos.
+  if (details === undefined || details === null) return 0;
   let total = 0;
   if (details.pages_medium !== undefined) {
     total += details.pages_medium * OCR_COSTS_BRL.pageMedium;

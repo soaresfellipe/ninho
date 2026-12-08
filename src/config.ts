@@ -39,6 +39,10 @@ export interface NinhoConfig {
   maxOutputChars: number;
   /** Diretório de sessões, relativo ao workspace. */
   sessionsDir: string;
+  /** Flex: cai para o tier `standard` ao esgotar as retentativas em 429. */
+  flexFallback: boolean;
+  /** Flex: retentativas extras após a primeira falha (total = n + 1). */
+  flexMaxRetries: number;
 }
 
 export const DEFAULT_CONFIG: NinhoConfig = {
@@ -53,6 +57,8 @@ export const DEFAULT_CONFIG: NinhoConfig = {
   defaultTimeoutS: 120,
   maxOutputChars: 16000,
   sessionsDir: '.ninho/sessions',
+  flexFallback: true,
+  flexMaxRetries: 4,
 };
 
 /** Subconjunto do config aceito nos arquivos `config.json`. */
@@ -70,6 +76,8 @@ export type ConfigFile = Partial<
     | 'defaultTimeoutS'
     | 'maxOutputChars'
     | 'sessionsDir'
+    | 'flexFallback'
+    | 'flexMaxRetries'
   >
 >;
 
@@ -133,6 +141,9 @@ export function parseConfigFile(raw: unknown): ConfigFile {
   if (typeof obj['sessionsDir'] === 'string' && obj['sessionsDir'].length > 0) {
     out.sessionsDir = obj['sessionsDir'];
   }
+  if (typeof obj['flexFallback'] === 'boolean') out.flexFallback = obj['flexFallback'];
+  const flexRetries = pickInt(obj['flexMaxRetries'], 0, 10);
+  if (flexRetries !== undefined) out.flexMaxRetries = flexRetries;
   return out;
 }
 
@@ -159,7 +170,22 @@ function envToConfig(env: NodeJS.ProcessEnv): ConfigFile {
   if (trust !== undefined) out.trust = trust;
   const profile = pickEnum(env['NINHO_PROFILE'], PROFILES);
   if (profile !== undefined) out.profile = profile;
+  const flexFallback = parseBoolEnv(env['NINHO_FLEX_FALLBACK']);
+  if (flexFallback !== undefined) out.flexFallback = flexFallback;
+  const flexRetries = pickInt(Number(env['NINHO_FLEX_MAX_RETRIES']), 0, 10);
+  if (flexRetries !== undefined && env['NINHO_FLEX_MAX_RETRIES'] !== undefined && env['NINHO_FLEX_MAX_RETRIES'] !== '') {
+    out.flexMaxRetries = flexRetries;
+  }
   return out;
+}
+
+/** `true`/`1`/`yes` → true; `false`/`0`/`no` → false; resto → undefined. */
+function parseBoolEnv(value: string | undefined): boolean | undefined {
+  if (value === undefined) return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1' || normalized === 'yes') return true;
+  if (normalized === 'false' || normalized === '0' || normalized === 'no') return false;
+  return undefined;
 }
 
 export interface LoadConfigOptions {
@@ -213,17 +239,14 @@ export function redactConfig(config: NinhoConfig): NinhoConfig & { apiKey: strin
 }
 
 /**
- * Resolve o modelo efetivo dado o sufixo BR-SP: `--br-sp` troca o modelo para
- * a variante `-br-sp` (+30%) com inferência 100% no Brasil. Modelos sem
- * variante `-br-sp` documentada (ex.: `sabia-4`) não são alterados.
+ * Resolve o modelo efetivo dado o sufixo BR-SP: `--br-sp` troca QUALQUER
+ * modelo para a variante `-br-sp` (+30%) com inferência 100% no Brasil —
+ * mesmo contrato de `enforceBrSpModel` (src/provider/audit.ts), idempotente.
  */
 export function resolveEffectiveModel(model: MaritacaModel, brSp: boolean): MaritacaModel {
   if (!brSp) return model;
   if (typeof model !== 'string' || model.endsWith('-br-sp')) return model;
-  if (model === 'S5' || model === 'S5-nano' || model === 'sabia-4-thinking') {
-    return `${model}-br-sp`;
-  }
-  return model;
+  return `${model}-br-sp`;
 }
 
 /**

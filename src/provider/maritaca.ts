@@ -35,9 +35,12 @@ import type {
   ResponseInputItem,
   ResponseOutputItem,
   ServiceTier,
+  TokenUsage,
   ToolDefinition,
 } from '../types.ts';
-import { isS5Family } from './pricing.ts';
+import { enforceBrSpModel, type BrSpAuditInput, BrSpAuditLogger } from './audit.ts';
+import { withFlexRetry } from './flex.ts';
+import { calculateCostBrl, isS5Family } from './pricing.ts';
 
 export type { MaritacaResponse };
 
@@ -120,6 +123,14 @@ export interface CreateResponseOptions {
   textFormat?: { name: string; schema: Record<string, unknown> } | undefined;
   serviceTier?: ServiceTier | undefined;
   parallelToolCalls?: boolean | undefined;
+  /** Força a variante `-br-sp` nesta chamada (sobrepõe o valor do cliente). */
+  brSp?: boolean | undefined;
+  /**
+   * Não é enviado à API: `store: false` é o modo de operação do Ninho e é
+   * forçado em `buildRequestParams`. Passar `true` lança `Error` (hard-lock;
+   * em modo BR-SP a checagem também é feita antes da requisição).
+   */
+  store?: boolean | undefined;
 }
 
 /**
@@ -127,6 +138,11 @@ export interface CreateResponseOptions {
  * invariantes da Maritaca. Pura e determinística (mesma entrada → mesmo JSON).
  */
 export function buildRequestParams(options: CreateResponseOptions): Record<string, unknown> {
+  if (options.store === true) {
+    throw new Error(
+      'store: true não é suportado no Ninho: `store: false` é o modo de operação (invariante 1 da API Maritaca).',
+    );
+  }
   const body: Record<string, unknown> = {
     model: options.model,
     input: options.input,
@@ -242,14 +258,37 @@ export interface MaritacaClientOptions {
   defaultHeaders?: Record<string, string> | undefined;
   /** Cliente OpenAI totalmente injetado (mock); ignora as demais opções. */
   client?: OpenAI | undefined;
+  /** Soberania BR-SP: força `-br-sp`, trava `store:false` e audita chamadas. */
+  brSp?: boolean | undefined;
+  /** Flex: cai para `standard` ao esgotar as retentativas (padrão true). */
+  flexFallback?: boolean | undefined;
+  /** Flex: retentativas extras após a primeira falha (padrão 4). */
+  flexMaxRetries?: number | undefined;
+  /** Trilha de auditoria BR-SP (só escreve quando `brSp` está ativo). */
+  auditLogger?: BrSpAuditLogger | undefined;
+  /** Injetáveis para testes determinísticos do backoff Flex. */
+  sleep?: ((ms: number) => Promise<void>) | undefined;
+  random?: (() => number) | undefined;
 }
 
 export class MaritacaClient {
   private readonly openai: OpenAI;
   /** baseURL normalizado usado na construção do cliente (vazio com mock injetado). */
   readonly resolvedBaseUrl: string;
+  private readonly brSp: boolean;
+  private readonly flexFallback: boolean;
+  private readonly flexMaxRetries: number;
+  private readonly auditLogger: BrSpAuditLogger | undefined;
+  private readonly sleepFn: (ms: number) => Promise<void>;
+  private readonly randomFn: () => number;
 
   constructor(options: MaritacaClientOptions) {
+    this.brSp = options.brSp ?? false;
+    this.flexFallback = options.flexFallback ?? true;
+    this.flexMaxRetries = options.flexMaxRetries ?? 4;
+    this.auditLogger = options.auditLogger;
+    this.sleepFn = options.sleep ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+    this.randomFn = options.random ?? Math.random;
     if (options.client !== undefined) {
       this.openai = options.client;
       this.resolvedBaseUrl = '';
@@ -266,31 +305,214 @@ export class MaritacaClient {
     });
   }
 
+  /** Escreve na trilha de auditoria quando BR-SP está ativo (metadados só). */
+  private writeAudit(brSp: boolean, input: BrSpAuditInput): void {
+    if (!brSp || this.auditLogger === undefined) return;
+    this.auditLogger.log(input);
+  }
+
+  private static errorMessage(error: unknown): string {
+    return error instanceof Error ? error.message : String(error);
+  }
+
+  /**
+   * Normaliza o `usage` da resposta: a API real pode devolver `null` em
+   * `tool_execution_details`/`extraction_details` (o que quebraria o cálculo
+   * de custo); campos ausentes/não numéricos descartam o objeto.
+   */
+  private static normalizeUsage(raw: unknown): TokenUsage | undefined {
+    if (typeof raw !== 'object' || raw === null) return undefined;
+    const rec = raw as Record<string, unknown>;
+    const numberOrUndefined = (value: unknown): number | undefined =>
+      typeof value === 'number' ? value : undefined;
+    const inputTokens = numberOrUndefined(rec['input_tokens']);
+    const outputTokens = numberOrUndefined(rec['output_tokens']);
+    const totalTokens = numberOrUndefined(rec['total_tokens']);
+    if (inputTokens === undefined || outputTokens === undefined || totalTokens === undefined) {
+      return undefined;
+    }
+    const inputDetails =
+      typeof rec['input_tokens_details'] === 'object' && rec['input_tokens_details'] !== null
+        ? (rec['input_tokens_details'] as NonNullable<TokenUsage['input_tokens_details']>)
+        : undefined;
+    const outputDetails =
+      typeof rec['output_tokens_details'] === 'object' && rec['output_tokens_details'] !== null
+        ? (rec['output_tokens_details'] as NonNullable<TokenUsage['output_tokens_details']>)
+        : undefined;
+    const toolDetails =
+      typeof rec['tool_execution_details'] === 'object' && rec['tool_execution_details'] !== null
+        ? (rec['tool_execution_details'] as NonNullable<TokenUsage['tool_execution_details']>)
+        : undefined;
+    const extractionDetails =
+      typeof rec['extraction_details'] === 'object' && rec['extraction_details'] !== null
+        ? (rec['extraction_details'] as NonNullable<TokenUsage['extraction_details']>)
+        : undefined;
+    return {
+      input_tokens: inputTokens,
+      ...(inputDetails !== undefined ? { input_tokens_details: inputDetails } : {}),
+      output_tokens: outputTokens,
+      ...(outputDetails !== undefined ? { output_tokens_details: outputDetails } : {}),
+      total_tokens: totalTokens,
+      ...(toolDetails !== undefined ? { tool_execution_details: toolDetails } : {}),
+      ...(extractionDetails !== undefined ? { extraction_details: extractionDetails } : {}),
+    };
+  }
+
   /** Chamada não-streaming (`stream: false` — exigido por tools server-side). */
   async createResponse(options: CreateResponseOptions): Promise<MaritacaResponse> {
-    const body = buildRequestParams(options);
-    return await this.openai.responses.create(
-      body as unknown as OpenAI.Responses.ResponseCreateParamsNonStreaming,
-    );
+    const brSp = options.brSp ?? this.brSp;
+    if (brSp && options.store === true) {
+      throw new Error(
+        'store: true é proibido em modo BR-SP (LGPD): nada pode persistir fora do território nacional.',
+      );
+    }
+    const requestedModel = String(options.model);
+    const effectiveModel = brSp ? enforceBrSpModel(options.model) : options.model;
+    const requestedTier: ServiceTier = options.serviceTier ?? 'standard';
+    const endpoint =
+      this.resolvedBaseUrl.length > 0 ? `${this.resolvedBaseUrl}/responses` : 'responses';
+
+    const callOnce = (tier: ServiceTier, _attempt: number): Promise<MaritacaResponse> => {
+      const body = buildRequestParams({ ...options, model: effectiveModel, serviceTier: tier });
+      return this.openai.responses.create(
+        body as unknown as OpenAI.Responses.ResponseCreateParamsNonStreaming,
+      );
+    };
+
+    let response: MaritacaResponse;
+    let effectiveTier: ServiceTier = requestedTier;
+    try {
+      if (requestedTier === 'flex') {
+        const flex = await withFlexRetry(callOnce, {
+          serviceTier: 'flex',
+          maxRetries: this.flexMaxRetries,
+          fallbackToStandard: this.flexFallback,
+          sleep: this.sleepFn,
+          random: this.randomFn,
+          onRetry: (info) => {
+            this.writeAudit(brSp, {
+              operation: 'responses',
+              requestedModel,
+              effectiveModel,
+              serviceTier: requestedTier,
+              endpoint,
+              status: 'error',
+              ...(info.status !== undefined ? { note: `flex retry ${info.attempt}: ${info.reason} (HTTP ${info.status})` } : { note: `flex retry ${info.attempt}: ${info.reason}` }),
+            });
+          },
+        });
+        response = flex.result;
+        effectiveTier = flex.effectiveTier;
+      } else {
+        response = await callOnce(requestedTier, 1);
+      }
+    } catch (error) {
+      this.writeAudit(brSp, {
+        operation: 'responses',
+        requestedModel,
+        effectiveModel,
+        serviceTier: requestedTier,
+        endpoint,
+        status: 'error',
+        note: MaritacaClient.errorMessage(error),
+      });
+      throw error;
+    }
+
+    const usage = MaritacaClient.normalizeUsage((response as unknown as { usage?: unknown }).usage);
+    const costBrl =
+      usage !== undefined
+        ? calculateCostBrl({ model: effectiveModel, usage, serviceTier: effectiveTier }).totalCost
+        : undefined;
+    this.writeAudit(brSp, {
+      operation: 'responses',
+      requestedModel,
+      effectiveModel,
+      serviceTier: requestedTier,
+      endpoint,
+      status: effectiveTier === requestedTier ? 'ok' : 'fallback',
+      ...(usage !== undefined ? { usage } : {}),
+      ...(costBrl !== undefined ? { costBrl } : {}),
+    });
+    return response;
   }
 
   /**
    * Chamada em streaming SSE. Encaminha os eventos de interesse para os
    * handlers e retorna o resultado agregado. Em `response.failed`, invoca
    * `onFailed` e lança `MaritacaApiError`.
+   *
+   * No Flex, apenas a abertura do stream é retentada (429/fila/timeout);
+   * depois que chunks começam a chegar, erros NÃO são retentados — o cache
+   * de prefixo e a ordem dos eventos seriam violados por um restart cego.
    */
   async streamResponse(
     options: CreateResponseOptions,
     handlers: StreamHandlers = {},
   ): Promise<StreamResult> {
-    const body = { ...buildRequestParams(options), stream: true };
-    const stream = await this.openai.responses.create(
-      body as unknown as OpenAI.Responses.ResponseCreateParamsStreaming,
-    );
+    const brSp = options.brSp ?? this.brSp;
+    if (brSp && options.store === true) {
+      throw new Error(
+        'store: true é proibido em modo BR-SP (LGPD): nada pode persistir fora do território nacional.',
+      );
+    }
+    const requestedModel = String(options.model);
+    const effectiveModel = brSp ? enforceBrSpModel(options.model) : options.model;
+    const requestedTier: ServiceTier = options.serviceTier ?? 'standard';
+    const endpoint =
+      this.resolvedBaseUrl.length > 0 ? `${this.resolvedBaseUrl}/responses` : 'responses';
+
+    const openStream = (tier: ServiceTier, _attempt: number) => {
+      const body = { ...buildRequestParams({ ...options, model: effectiveModel, serviceTier: tier }), stream: true };
+      return this.openai.responses.create(
+        body as unknown as OpenAI.Responses.ResponseCreateParamsStreaming,
+      );
+    };
+
+    let stream: Awaited<ReturnType<typeof openStream>>;
+    let effectiveTier: ServiceTier = requestedTier;
+    try {
+      if (requestedTier === 'flex') {
+        const flex = await withFlexRetry(openStream, {
+          serviceTier: 'flex',
+          maxRetries: this.flexMaxRetries,
+          fallbackToStandard: this.flexFallback,
+          sleep: this.sleepFn,
+          random: this.randomFn,
+          onRetry: (info) => {
+            this.writeAudit(brSp, {
+              operation: 'responses',
+              requestedModel,
+              effectiveModel,
+              serviceTier: requestedTier,
+              endpoint,
+              status: 'error',
+              ...(info.status !== undefined ? { note: `flex retry ${info.attempt}: ${info.reason} (HTTP ${info.status})` } : { note: `flex retry ${info.attempt}: ${info.reason}` }),
+            });
+          },
+        });
+        stream = flex.result;
+        effectiveTier = flex.effectiveTier;
+      } else {
+        stream = await openStream(requestedTier, 1);
+      }
+    } catch (error) {
+      this.writeAudit(brSp, {
+        operation: 'responses',
+        requestedModel,
+        effectiveModel,
+        serviceTier: requestedTier,
+        endpoint,
+        status: 'error',
+        note: MaritacaClient.errorMessage(error),
+      });
+      throw error;
+    }
 
     const result: StreamResult = { response: undefined, output: [], text: '', reasoningSummaryText: '' };
 
-    for await (const event of stream as AsyncIterable<ResponseStreamEvent>) {
+    try {
+      for await (const event of stream as AsyncIterable<ResponseStreamEvent>) {
       switch (event.type) {
         case 'response.output_text.delta': {
           const deltaEvent = event as ResponseTextDeltaEvent;
@@ -332,7 +554,37 @@ export class MaritacaClient {
         default:
           break;
       }
+      }
+    } catch (error) {
+      this.writeAudit(brSp, {
+        operation: 'responses',
+        requestedModel,
+        effectiveModel,
+        serviceTier: requestedTier,
+        endpoint,
+        status: 'error',
+        note: MaritacaClient.errorMessage(error),
+      });
+      throw error;
     }
+
+    const usage = MaritacaClient.normalizeUsage(
+      (result.response as unknown as { usage?: unknown } | undefined)?.usage,
+    );
+    const costBrl =
+      usage !== undefined
+        ? calculateCostBrl({ model: effectiveModel, usage, serviceTier: effectiveTier }).totalCost
+        : undefined;
+    this.writeAudit(brSp, {
+      operation: 'responses',
+      requestedModel,
+      effectiveModel,
+      serviceTier: requestedTier,
+      endpoint,
+      status: effectiveTier === requestedTier ? 'ok' : 'fallback',
+      ...(usage !== undefined ? { usage } : {}),
+      ...(costBrl !== undefined ? { costBrl } : {}),
+    });
 
     return result;
   }

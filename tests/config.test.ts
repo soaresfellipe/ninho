@@ -130,6 +130,60 @@ describe('parseConfigFile — validação', () => {
   });
 });
 
+describe('flexFallback / flexMaxRetries — config, env e overrides', () => {
+  test('defaults: fallback true, 4 retentativas', () => {
+    const cfg = loadConfig({ cwd: makeTempRoot(), homeDir: makeTempRoot(), env: CLEAN_ENV });
+    expect(cfg.flexFallback).toBe(true);
+    expect(cfg.flexMaxRetries).toBe(4);
+  });
+
+  test('arquivo de config aceita flexFallback e flexMaxRetries', () => {
+    const cwd = makeTempRoot();
+    mkdirSync(join(cwd, '.ninho'));
+    writeFileSync(
+      join(cwd, '.ninho', 'config.json'),
+      JSON.stringify({ flexFallback: false, flexMaxRetries: 2 }),
+    );
+    const cfg = loadConfig({ cwd, homeDir: makeTempRoot(), env: CLEAN_ENV });
+    expect(cfg.flexFallback).toBe(false);
+    expect(cfg.flexMaxRetries).toBe(2);
+  });
+
+  test('env NINHO_FLEX_FALLBACK sobrepõe arquivo', () => {
+    const cwd = makeTempRoot();
+    mkdirSync(join(cwd, '.ninho'));
+    writeFileSync(join(cwd, '.ninho', 'config.json'), JSON.stringify({ flexFallback: true }));
+    const cfg = loadConfig({
+      cwd,
+      homeDir: makeTempRoot(),
+      env: { ...CLEAN_ENV, NINHO_FLEX_FALLBACK: 'false', NINHO_FLEX_MAX_RETRIES: '6' },
+    });
+    expect(cfg.flexFallback).toBe(false);
+    expect(cfg.flexMaxRetries).toBe(6);
+  });
+
+  test('valores inválidos são ignorados (defaults prevalecem)', () => {
+    const cfg = loadConfig({
+      cwd: makeTempRoot(),
+      homeDir: makeTempRoot(),
+      env: { ...CLEAN_ENV, NINHO_FLEX_FALLBACK: 'talvez', NINHO_FLEX_MAX_RETRIES: '99' },
+    });
+    expect(cfg.flexFallback).toBe(true);
+    expect(cfg.flexMaxRetries).toBe(4);
+  });
+
+  test('overrides de CLI têm precedência máxima', () => {
+    const cfg = loadConfig({
+      cwd: makeTempRoot(),
+      homeDir: makeTempRoot(),
+      env: { ...CLEAN_ENV, NINHO_FLEX_FALLBACK: 'true' },
+      overrides: { flexFallback: false, flexMaxRetries: 0 },
+    });
+    expect(cfg.flexFallback).toBe(false);
+    expect(cfg.flexMaxRetries).toBe(0);
+  });
+});
+
 describe('redactConfig', () => {
   test('substitui a apiKey e preserva o restante', () => {
     const cfg = loadConfig({
@@ -160,10 +214,14 @@ describe('resolveEffectiveModel — BR-SP', () => {
     expect(resolveEffectiveModel('sabia-4-thinking', true)).toBe('sabia-4-thinking-br-sp');
   });
 
-  test('não duplica sufixo nem altera modelos sem variante', () => {
+  test('alinhado com enforceBrSpModel: TODA a família recebe o sufixo', () => {
+    expect(resolveEffectiveModel('sabia-4', true)).toBe('sabia-4-br-sp');
+    expect(resolveEffectiveModel('sabiazinho-4', true)).toBe('sabiazinho-4-br-sp');
+  });
+
+  test('não duplica sufixo', () => {
     expect(resolveEffectiveModel('S5-br-sp', true)).toBe('S5-br-sp');
-    expect(resolveEffectiveModel('sabia-4', true)).toBe('sabia-4');
-    expect(resolveEffectiveModel('sabiazinho-4', true)).toBe('sabiazinho-4');
+    expect(resolveEffectiveModel('sabia-4-br-sp', true)).toBe('sabia-4-br-sp');
   });
 
   test('sem --br-sp o modelo passa intacto', () => {

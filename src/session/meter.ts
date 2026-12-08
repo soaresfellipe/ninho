@@ -22,6 +22,20 @@ export interface RecordTurnOptions {
   now?: Date | undefined;
 }
 
+/**
+ * Uso de uma tool externa (ponte `ninho-*`: search, data-ocean, ocr, image)
+ * acumulado no total da sessão. `cached: true` (cache hit de OCR) custa R$ 0.
+ */
+export interface RecordToolCostOptions {
+  operation: string;
+  model?: MaritacaModel | undefined;
+  usage?: TokenUsage | undefined;
+  /** Custo já calculado pelo chamador; sem ele, deriva do `usage`. */
+  costBrl?: number | undefined;
+  /** Serve do cache local (0 chamadas à API): custo forçado para R$ 0. */
+  cached?: boolean | undefined;
+}
+
 export interface MeterTotals {
   turns: number;
   inputTokens: number;
@@ -33,6 +47,10 @@ export interface MeterTotals {
   cacheHitRatio: number;
   /** Duração acumulada da sessão em ms. */
   durationMs: number;
+  /** Custo acumulado das tools nativas via ponte (incluído em `costBrl`). */
+  toolCostBrl: number;
+  /** Chamadas de tool registradas via `recordToolCost`. */
+  toolCalls: number;
 }
 
 function formatTokens(n: number): string {
@@ -66,6 +84,8 @@ export class SessionMeter {
   private totalOutputTokens = 0;
   private totalReasoningTokens = 0;
   private totalCostBrl = 0;
+  private totalToolCostBrl = 0;
+  private toolCallCount = 0;
   private totalDurationMs = 0;
   private lastTelemetry: TurnTelemetry | undefined;
   private model: MaritacaModel;
@@ -90,6 +110,8 @@ export class SessionMeter {
       costBrl: this.totalCostBrl,
       cacheHitRatio: this.totalInputTokens > 0 ? this.totalCachedTokens / this.totalInputTokens : 0,
       durationMs: this.totalDurationMs,
+      toolCostBrl: this.totalToolCostBrl,
+      toolCalls: this.toolCallCount,
     };
   }
 
@@ -148,6 +170,43 @@ export class SessionMeter {
     this.lastTelemetry = telemetry;
 
     return telemetry;
+  }
+
+  /**
+   * Registra o uso de uma tool nativa chamada via ponte (`ninho-search`,
+   * `ninho-data-ocean`, `ninho-ocr`, `ninho-image`): soma o custo em BRL (e os
+   * tokens, quando reportados) nos totais da sessão — o valor aparece na linha
+   * `[ninho]` e em `/status`, sem contar como turno de API.
+   */
+  recordToolCost(options: RecordToolCostOptions): { costBrl: number } {
+    const usage = options.usage;
+    let costBrl: number;
+    if (options.cached === true) {
+      costBrl = 0; // cache hit (OCR): zero chamadas à API
+    } else if (options.costBrl !== undefined) {
+      costBrl = options.costBrl;
+    } else if (usage !== undefined) {
+      costBrl = calculateCostBrl({
+        model: options.model ?? this.model,
+        usage,
+      }).totalCost;
+    } else {
+      costBrl = 0;
+    }
+
+    this.toolCallCount += 1;
+    this.totalToolCostBrl += costBrl;
+    this.totalCostBrl += costBrl;
+    if (usage !== undefined && options.cached !== true) {
+      this.totalInputTokens += usage.input_tokens;
+      this.totalCachedTokens += Math.min(usage.input_tokens_details?.cached_tokens ?? 0, usage.input_tokens);
+      this.totalOutputTokens += usage.output_tokens;
+      this.totalReasoningTokens += Math.min(
+        usage.output_tokens_details?.reasoning_tokens ?? 0,
+        usage.output_tokens,
+      );
+    }
+    return { costBrl };
   }
 
   /**

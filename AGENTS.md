@@ -64,6 +64,10 @@ Base URL: `https://chat.maritaca.ai/api` (Responses API, `POST /v1/responses`).
    em cadência rápida (<20s) mantêm hits de 60–97%; em cadência lenta o hit é
    intermitente. O prefixo enviado pelo Ninho é byte-estável — qualquer
    disponibilidade de cache é aproveitada integralmente.
+12. **`usage.tool_execution_details` e `usage.extraction_details` vêm como
+   `null`** (não ausentes) quando nenhuma ferramenta server-side/extração OCR
+   rodou (verificado contra a API real): tratar `null` como custo zero
+   (`calculateCostBrl` é defensivo; nunca propagar o objeto cru).
 
 ## Segurança
 

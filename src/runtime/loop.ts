@@ -15,7 +15,11 @@
  */
 
 import { copyFileSync, existsSync } from 'node:fs';
-import { ensureSessionDir, type NinhoConfig } from '../config.ts';
+import path from 'node:path';
+import { ensureSessionDir, resolveEffectiveModel, type NinhoConfig } from '../config.ts';
+import { BridgeServer, type BridgeToolUsageEvent } from '../hands/bridge-server.ts';
+import { bridgeHandlersFromService, type NativeToolsService } from '../provider/native-tools.ts';
+import type { BrSpAuditLogger } from '../provider/audit.ts';
 import type {
   ApprovalPromptFn,
   FunctionCallOutputItem,
@@ -76,6 +80,19 @@ export interface AgentSessionOptions {
   callbacks?: LoopCallbacks | undefined;
   /** Retoma a sessão existente no disco (transcript + cofre). */
   resume?: boolean | undefined;
+  /**
+   * Serviço de tools nativas Maritaca (web_search, data_ocean, OCR, imagens).
+   * Quando presente (e `disableBridge` não estiver ativo), a sessão sobe um
+   * `BridgeServer` local e injeta `NINHO_BRIDGE_URL/TOKEN` + `bin/` no PATH
+   * dos comandos de shell — sem nunca expor a API key ao subprocesso.
+   */
+  nativeTools?: NativeToolsService | undefined;
+  /** Desliga a ponte explicitamente (testes offline / modo sem rede). */
+  disableBridge?: boolean | undefined;
+  /** Soberania BR-SP (exibida no /status e aplicada em client/tools). */
+  brSp?: boolean | undefined;
+  /** Trilha de auditoria BR-SP (caminho exibido no /status). */
+  auditLogger?: BrSpAuditLogger | undefined;
 }
 
 export interface TurnResult {
@@ -216,6 +233,10 @@ export class AgentSession {
   private readonly maxSteps: number;
   private readonly callbacks: LoopCallbacks;
   private readonly serviceTier: ServiceTier | undefined;
+  private readonly nativeTools: NativeToolsService | undefined;
+  private readonly brSp: boolean;
+  private readonly auditLogger: BrSpAuditLogger | undefined;
+  private bridge: BridgeServer | undefined;
 
   private model: MaritacaModel;
   private effort: ReasoningEffort;
@@ -235,7 +256,16 @@ export class AgentSession {
     this.maxSteps = options.maxSteps ?? DEFAULT_MAX_STEPS;
     this.callbacks = options.callbacks ?? {};
     this.serviceTier = options.serviceTier;
+    this.nativeTools = options.nativeTools;
+    this.brSp = options.brSp ?? false;
+    this.auditLogger = options.auditLogger;
     this.model = options.config.model;
+    // BR-SP: o modelo efetivo é `-br-sp` na SESSÃO INTEIRA (medidor precifica
+    // +30% e /status mostra a variante) — mesmo contrato de enforceBrSpModel;
+    // o cliente re-aplica o sufixo de forma idempotente.
+    if (this.brSp) {
+      this.model = resolveEffectiveModel(this.model, true);
+    }
     this.effort = options.config.reasoningEffort;
     this.reasoningContext = options.config.reasoningContext;
     this.trust = options.config.trust;
@@ -249,6 +279,14 @@ export class AgentSession {
       this.resumeFromDisk();
     } else {
       this.vault.load();
+    }
+
+    if (this.nativeTools !== undefined && options.disableBridge !== true) {
+      this.bridge = new BridgeServer({
+        handlers: bridgeHandlersFromService(this.nativeTools),
+        onToolUsage: (event) => this.recordBridgeUsage(event),
+      });
+      this.bridge.start();
     }
 
     this.store.appendEvent({
@@ -298,6 +336,26 @@ export class AgentSession {
     return this.trust;
   }
 
+  /** Tier de serviço em uso (`standard` quando não configurado). */
+  get currentServiceTier(): ServiceTier {
+    return this.serviceTier ?? 'standard';
+  }
+
+  /** Soberania BR-SP ativa nesta sessão. */
+  get brSpEnabled(): boolean {
+    return this.brSp;
+  }
+
+  /** Caminho da trilha de auditoria BR-SP (quando ativa). */
+  get auditLogPath(): string | undefined {
+    return this.auditLogger?.filePath;
+  }
+
+  /** true quando a ponte IPC local (`ninho-*`) está no ar. */
+  get bridgeActive(): boolean {
+    return this.bridge !== undefined;
+  }
+
   setModel(model: MaritacaModel): void {
     if (model === this.model) return;
     this.model = model;
@@ -326,6 +384,58 @@ export class AgentSession {
   /** Linha `[ninho]` atual (última telemetria registrada). */
   meterLine(): string {
     return this.meter.formatStatusLine();
+  }
+
+  /**
+   * Encerra recursos da sessão: para o `BridgeServer` e libera a hand.
+   * Idempotente e seguro para chamar em `finally`.
+   */
+  async dispose(): Promise<void> {
+    const bridge = this.bridge;
+    this.bridge = undefined;
+    if (bridge !== undefined) {
+      await bridge.stop();
+    }
+    await this.hand.dispose();
+  }
+
+  // -- Ponte IPC local (tools nativas sem expor a API key) ------------------
+
+  /** Uso de tool nativa via ponte → medidor da sessão + evento no log. */
+  private recordBridgeUsage(event: BridgeToolUsageEvent): void {
+    const recorded = this.meter.recordToolCost({
+      operation: event.operation,
+      costBrl: event.costBrl,
+      ...(event.model !== undefined ? { model: event.model } : {}),
+      ...(event.usage !== undefined ? { usage: event.usage } : {}),
+    });
+    this.store.appendEvent({
+      type: 'tool_usage',
+      operation: event.operation,
+      costBrl: recorded.costBrl,
+      ...(event.model !== undefined ? { model: event.model } : {}),
+      ...(event.usage !== undefined ? { usage: event.usage } : {}),
+    });
+  }
+
+  /**
+   * Ambiente extra para `hand.execute`: credenciais efêmeras da ponte
+   * (`NINHO_BRIDGE_URL/TOKEN`) + `bin/` dos wrappers `ninho-*` ANTEPENDE ao
+   * PATH existente. A chave da API NUNCA entra aqui.
+   *
+   * No Windows `process.env` costuma usar `Path` (caixa mista): a mesclagem é
+   * case-insensitive e reutiliza a chave existente — passar `Path` E `PATH`
+   * juntos faz PowerShell/Bun perderem uma das duas.
+   */
+  private handEnv(): Record<string, string> | undefined {
+    if (this.bridge === undefined) return undefined;
+    const env: Record<string, string> = { ...this.bridge.getEnv() };
+    const binDir = this.bridge.getBinDir();
+    const pathKey =
+      Object.keys(process.env).find((key) => key.toLowerCase() === 'path') ?? 'PATH';
+    const current = process.env[pathKey] ?? '';
+    env[pathKey] = `${binDir}${path.delimiter}${current}`;
+    return env;
   }
 
   // -- Turno ----------------------------------------------------------------
@@ -569,10 +679,12 @@ export class AgentSession {
       });
     } else {
       stats.commandsExecuted += 1;
+      const env = this.handEnv();
       const result = await this.hand.execute(command, {
         timeoutS,
         cwd: this.workspaceDir,
         onOutput: (chunk) => this.callbacks.onToolOutput?.(chunk),
+        ...(env !== undefined ? { env } : {}),
       });
       this.store.appendEvent({
         type: 'hand_result',

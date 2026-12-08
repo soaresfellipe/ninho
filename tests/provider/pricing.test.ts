@@ -234,4 +234,25 @@ describe('calculateCostBrl', () => {
     expect(cost.inputCost).toBe(0);
     expect(cost.cachedInputCost).toBeCloseTo((100 / 1_000_000) * 0.05, 12);
   });
+
+  test('tool_execution_details/extraction_details null (API real) não quebram o cálculo', () => {
+    // A Maritaca devolve `null` (não ausente) quando nenhuma tool/extração
+    // rodou — antes da defensiva, isso lançava TypeError em vez de custo 0.
+    const cost = calculateCostBrl({
+      model: 'S5',
+      usage: {
+        input_tokens: 1_000,
+        output_tokens: 100,
+        total_tokens: 1_100,
+        // A API real devolve `null` (não ausente) nos detalhes não usados;
+        // o tipo oficial declara `| undefined`, então o null entra via cast.
+        tool_execution_details: null as unknown as TokenUsage['tool_execution_details'],
+        extraction_details: null as unknown as TokenUsage['extraction_details'],
+      } as TokenUsage,
+      now: DAY_BRT,
+    });
+    expect(cost.toolCost).toBe(0);
+    expect(cost.extractionCost).toBe(0);
+    expect(cost.totalCost).toBeGreaterThan(0);
+  });
 });

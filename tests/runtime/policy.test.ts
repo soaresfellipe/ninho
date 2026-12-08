@@ -95,6 +95,8 @@ describe('classifyCommandRisk — low', () => {
     'Get-Command bun',
     'ninho-search "cotação do dólar"',
     'ninho-ocr docs/projeto.pdf',
+    'ninho-ocr docs/projeto.pdf --effort advanced',
+    'ninho-data-ocean "qual o IPCA de novembro?" --out saida.md',
     'Get-Content a.txt | Select-String padrao',
   ];
 
@@ -121,6 +123,9 @@ describe('classifyCommandRisk — medium', () => {
     'Set-Content saida.txt "conteúdo"',
     'Remove-Item notas.txt',
     'python analisar.py --out resultado.json',
+    // ninho-image grava arquivo de imagem (dentro do workspace): medium.
+    'ninho-image "logo do projeto em aquarela"',
+    'ninho-image "gráfico" --out artifacts/grafico.png',
   ];
 
   for (const command of mediumCases) {
@@ -172,6 +177,10 @@ describe('classifyCommandRisk — high', () => {
     ['New-Item /etc/passwd', /fora do workspace/],
     ['echo x > ..\\fora.txt', /fora do workspace/],
     ['Clear-Content ..\\log.txt', /fora do workspace|Clear-Content/],
+    // `--out` de ninho-* apontando fora do workspace é escrita de alto risco.
+    ['ninho-ocr docs/projeto.pdf --out C:\\Other\\extracao.md', /fora do workspace/],
+    ['ninho-image "logo" --out D:\\tmp\\logo.png', /fora do workspace/],
+    ['ninho-search "ipca" --out ..\\vazou.json', /fora do workspace/],
   ];
 
   for (const [command, reasonPattern] of highCases) {

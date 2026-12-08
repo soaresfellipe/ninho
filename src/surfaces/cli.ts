@@ -7,7 +7,7 @@
  *   ninho doctor             → diagnóstico de ambiente (nunca imprime a chave)
  *
  * Flags: --model --effort --context --trust <ask|full> --br-sp --flex
- *        --session <id> --cwd <dir> --max-steps <n> --json
+ *        --no-flex-fallback --session <id> --cwd <dir> --max-steps <n> --json
  */
 
 import { createInterface } from 'node:readline/promises';
@@ -15,12 +15,15 @@ import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
+  ensureSessionDir,
   loadConfig,
   redactConfig,
   resolveEffectiveModel,
   type ConfigOverrides,
 } from '../config.ts';
 import { MaritacaClient } from '../provider/maritaca.ts';
+import { NativeToolsService } from '../provider/native-tools.ts';
+import { BrSpAuditLogger } from '../provider/audit.ts';
 import { createLocalHand } from '../hands/index.ts';
 import { AgentSession, DEFAULT_MAX_STEPS } from '../runtime/loop.ts';
 import type {
@@ -44,8 +47,10 @@ Flags:
   --effort <nível>      esforço de raciocínio (none|minimal|low|medium|high|xhigh|max)
   --context <modo>      raciocínio no contexto (all_turns|current_turn)
   --trust <modo>        ask (padrão: confirma risco alto) | full
-  --br-sp               usa a variante -br-sp (+30%, inferência no Brasil)
+  --br-sp               usa a variante -br-sp (+30%, inferência no Brasil,
+                        trilha de auditoria audit-br-sp.jsonl)
   --flex                service_tier flex (-50%, pode enfileirar)
+  --no-flex-fallback    desativa a queda para o tier standard em 429 do Flex
   --session <id>        id da sessão (retoma com o mesmo id)
   --cwd <dir>           diretório de trabalho do agente
   --max-steps <n>       limite de passos por turno (padrão: ${DEFAULT_MAX_STEPS})
@@ -69,6 +74,8 @@ export interface ParsedCli {
   trust?: string | undefined;
   brSp?: boolean | undefined;
   flex?: boolean | undefined;
+  /** `false` quando `--no-flex-fallback` (padrão: herda do config). */
+  flexFallback?: boolean | undefined;
   session?: string | undefined;
   cwd?: string | undefined;
   maxSteps?: number | undefined;
@@ -106,6 +113,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCli {
         break;
       case '--flex':
         parsed.flex = true;
+        break;
+      case '--no-flex-fallback':
+        parsed.flexFallback = false;
         break;
       case '--session':
         parsed.session = value();
@@ -228,11 +238,16 @@ export function applySlashCommand(
     }
     case '/status': {
       const totals = session.meter.totals;
+      const audit = session.auditLogPath;
       return {
         handled: true,
         output:
           `model=${session.currentModel} effort=${session.currentEffort} context=${session.currentContext} ` +
-          `trust=${session.currentTrust} turnos=${totals.turns} custo=R$ ${totals.costBrl.toFixed(4)} ` +
+          `trust=${session.currentTrust} tier=${session.currentServiceTier} ` +
+          `br-sp=${session.brSpEnabled ? `sim (auditoria: ${audit ?? '—'})` : 'não'} ` +
+          `bridge=${session.bridgeActive ? 'ativa' : 'inativa'} ` +
+          `turnos=${totals.turns} custo=R$ ${totals.costBrl.toFixed(4)} ` +
+          `tools=R$ ${totals.toolCostBrl.toFixed(4)} (${totals.toolCalls} chamadas) ` +
           `in=${totals.inputTokens} out=${totals.outputTokens}\n${session.meterLine()}`,
       };
     }
@@ -265,6 +280,11 @@ export interface DoctorChecks {
   effort: string;
   trust: string;
   profile: string;
+  brSp: boolean;
+  serviceTier: string;
+  flexFallback: boolean;
+  flexMaxRetries: number;
+  bridgeBinDir: string | null;
 }
 
 /** Relatório determinístico do doctor (testável sem ambiente real). */
@@ -278,6 +298,8 @@ export function buildDoctorReport(checks: DoctorChecks): string {
   lines.push(`config projeto (<cwd>/.ninho/config.json): ${checks.projectConfigExists ? 'presente' : 'ausente'}`);
   lines.push(`MARITACA_API_KEY configurada: ${checks.apiKeyConfigured ? 'sim' : 'NÃO (defina no ambiente ou .env)'}`);
   lines.push(`modelo efetivo: ${checks.model} | effort: ${checks.effort} | trust: ${checks.trust} | perfil: ${checks.profile}`);
+  lines.push(`br-sp: ${checks.brSp ? `sim (auditoria audit-br-sp.jsonl)` : 'não'} | tier: ${checks.serviceTier} | flex fallback: ${checks.flexFallback ? `sim (${checks.flexMaxRetries} retentativas)` : 'desativado'}`);
+  lines.push(`tools nativas (bin/ninho-*): ${checks.bridgeBinDir ?? 'NÃO ENCONTRADO'}`);
   lines.push(`baseUrl: ${checks.baseUrl}`);
   return lines.join('\n');
 }
@@ -291,6 +313,8 @@ export interface RunCliDeps {
   client?: MaritacaClient | undefined;
   /** Hand injetada (testes offline); default: pwsh/bash local. */
   hand?: Hand | undefined;
+  /** Serviço de tools nativas injetado (testes offline). */
+  nativeTools?: NativeToolsService | undefined;
   env?: NodeJS.ProcessEnv | undefined;
   cwd?: string | undefined;
   homeDir?: string | undefined;
@@ -302,6 +326,12 @@ export interface RunCliDeps {
 
 function write(stream: NodeJS.WritableStream, text: string): void {
   stream.write(text);
+}
+
+/** Diretório `bin/` dos wrappers ninho-* (null quando não encontrado). */
+function pathToBridges(): string | null {
+  const binDir = join(import.meta.dir, '..', '..', 'bin');
+  return existsSync(join(binDir, 'ninho-tool.ts')) ? binDir : null;
 }
 
 function generateSessionId(): string {
@@ -325,16 +355,50 @@ async function createSession(
     ...(parsed.effort !== undefined ? { reasoningEffort: parsed.effort as ReasoningEffort } : {}),
     ...(parsed.context !== undefined ? { reasoningContext: parsed.context as ReasoningContext } : {}),
     ...(parsed.trust !== undefined ? { trust: parsed.trust as TrustMode } : {}),
+    ...(parsed.flexFallback !== undefined ? { flexFallback: parsed.flexFallback } : {}),
   };
   const config = loadConfig({ cwd, ...(deps.homeDir !== undefined ? { homeDir: deps.homeDir } : {}), ...(deps.env !== undefined ? { env: deps.env } : {}), overrides });
-  const model = String(resolveEffectiveModel(config.model, parsed.brSp === true));
+  const brSp = parsed.brSp === true;
+  const model = String(resolveEffectiveModel(config.model, brSp));
   const effectiveConfig = { ...config, model };
   const interactive = deps.interactive ?? process.stdin.isTTY === true;
+  const serviceTier = parsed.flex === true ? ('flex' as const) : undefined;
+  const sessionId = parsed.session ?? generateSessionId();
+  const sessionDir = ensureSessionDir(cwd, sessionId);
+
+  // Trilha de auditoria BR-SP (metadados de soberania; nunca a API key).
+  const auditLogger = brSp ? new BrSpAuditLogger(sessionDir, sessionId) : undefined;
 
   const client =
     deps.client ??
-    new MaritacaClient({ apiKey: effectiveConfig.apiKey, baseUrl: effectiveConfig.baseUrl });
-  const sessionId = parsed.session ?? generateSessionId();
+    new MaritacaClient({
+      apiKey: effectiveConfig.apiKey,
+      baseUrl: effectiveConfig.baseUrl,
+      brSp,
+      flexFallback: effectiveConfig.flexFallback,
+      flexMaxRetries: effectiveConfig.flexMaxRetries,
+      ...(auditLogger !== undefined ? { auditLogger } : {}),
+    });
+
+  // Tools nativas Maritaca servidas pela ponte IPC local (a API key fica no
+  // processo do Ninho; o shell só recebe NINHO_BRIDGE_URL/TOKEN efêmeros).
+  const nativeTools =
+    deps.nativeTools ??
+    (effectiveConfig.apiKey.length > 0
+      ? new NativeToolsService({
+          apiKey: effectiveConfig.apiKey,
+          baseUrl: effectiveConfig.baseUrl,
+          workspaceDir: cwd,
+          sessionDir,
+          sessionId,
+          brSp,
+          ...(serviceTier !== undefined ? { serviceTier } : {}),
+          flexFallback: effectiveConfig.flexFallback,
+          flexMaxRetries: effectiveConfig.flexMaxRetries,
+          ...(auditLogger !== undefined ? { auditLogger } : {}),
+        })
+      : undefined);
+
   const session = new AgentSession({
     config: effectiveConfig,
     workspaceDir: cwd,
@@ -344,13 +408,17 @@ async function createSession(
       deps.hand ??
       createLocalHand({
         workspaceDir: cwd,
+        sessionDir,
         maxOutputChars: effectiveConfig.maxOutputChars,
         defaultTimeoutS: effectiveConfig.defaultTimeoutS,
       }),
     interactive,
     approvalPrompt,
     maxSteps: parsed.maxSteps,
-    serviceTier: parsed.flex === true ? 'flex' : undefined,
+    ...(serviceTier !== undefined ? { serviceTier } : {}),
+    nativeTools,
+    ...(auditLogger !== undefined ? { auditLogger } : {}),
+    brSp,
     callbacks: {
       onTextDelta: (delta) => write(deps.out ?? process.stdout, delta),
       onReasoningSummaryDelta: (delta) =>
@@ -413,6 +481,7 @@ async function runChat(parsed: ParsedCli, deps: RunCliDeps): Promise<number> {
   } finally {
     rl.close();
     session.store.appendEvent({ type: 'session_end', reason: 'user' });
+    await session.dispose();
   }
   return 0;
 }
@@ -453,10 +522,12 @@ async function runHeadless(parsed: ParsedCli, deps: RunCliDeps): Promise<number>
       write(out, `\n${result.finalText}\n${result.meterLine}\n`);
     }
     session.store.appendEvent({ type: 'session_end', reason: 'complete' });
+    await session.dispose();
     return 0;
   } catch (error) {
     write(err, `[ninho] erro: ${error instanceof Error ? error.message : String(error)}\n`);
     session.store.appendEvent({ type: 'session_end', reason: 'crash' });
+    await session.dispose();
     return 1;
   }
 }
@@ -491,6 +562,11 @@ async function runDoctor(parsed: ParsedCli, deps: RunCliDeps): Promise<number> {
     effort: config.reasoningEffort,
     trust: config.trust,
     profile: config.profile,
+    brSp: parsed.brSp === true,
+    serviceTier: parsed.flex === true ? 'flex' : 'standard',
+    flexFallback: config.flexFallback,
+    flexMaxRetries: config.flexMaxRetries,
+    bridgeBinDir: typeof Bun !== 'undefined' ? pathToBridges() : null,
   });
   write(out, `${report}\n`);
   // Segurança: a chave NUNCA é impressa — apenas o booleano acima.

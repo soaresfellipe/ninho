@@ -185,6 +185,11 @@ describe('buildDoctorReport / runCli doctor', () => {
       effort: 'medium',
       trust: 'ask',
       profile: 'freehand',
+      brSp: false,
+      serviceTier: 'standard',
+      flexFallback: true,
+      flexMaxRetries: 4,
+      bridgeBinDir: 'C:\\dev\\ninho\\bin',
     });
     expect(report).toContain('bun: 1.4.0');
     expect(report).toContain('pwsh.exe');

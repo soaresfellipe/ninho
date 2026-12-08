@@ -291,6 +291,7 @@ export type SessionEvent =
   | { type: 'transcript_edit'; valid: boolean; rollback: boolean; detail?: string; at: string }
   | { type: 'hand_execute'; callId: string; command: string; timeoutS: number; risk: RiskLevel; decision: PolicyDecision; at: string }
   | { type: 'hand_result'; callId: string; exitCode: number | null; timedOut: boolean; offloadedTo?: string; durationMs: number; at: string }
+  | { type: 'tool_usage'; operation: string; model?: string; costBrl: number; usage?: TokenUsage; cached?: boolean; at: string }
   | { type: 'turn_end'; turn: number; telemetry: TurnTelemetry; at: string }
   | { type: 'session_end'; reason: 'user' | 'crash' | 'complete'; at: string };
 
