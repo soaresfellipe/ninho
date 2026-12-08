@@ -4,6 +4,7 @@
  * Comandos:
  *   ninho                    → REPL interativo com streaming (TUI mínima)
  *   ninho run "<prompt>"     → modo headless (risco alto negado sob --trust ask)
+ *   ninho acp                → servidor ACP v1 sobre stdio JSON-RPC (para IDEs)
  *   ninho doctor             → diagnóstico de ambiente (nunca imprime a chave)
  *
  * Flags: --model --effort --context --trust <ask|full> --profile <auto|freehand|guided>
@@ -27,6 +28,8 @@ import { NativeToolsService } from '../provider/native-tools.ts';
 import { BrSpAuditLogger } from '../provider/audit.ts';
 import { createLocalHand } from '../hands/index.ts';
 import { AgentSession, DEFAULT_MAX_STEPS } from '../runtime/loop.ts';
+import { discoverSkills } from '../extensions/skills.ts';
+import { runAcpStdioServer } from './acp.ts';
 import type {
   ApprovalPromptFn,
   Hand,
@@ -41,6 +44,8 @@ export const CLI_HELP = `ninho — agent harness Maritaca AI (Freehand)
 Uso:
   ninho                        REPL interativo (streaming de raciocínio + texto)
   ninho run "<prompt>"         executa uma tarefa até o fim (headless) e sai
+  ninho acp                    servidor ACP v1 sobre stdio JSON-RPC (IDEs;
+                               imprime APENAS linhas JSON-RPC no stdout)
   ninho doctor                 diagnostica o ambiente (bun, shell, config, chave)
 
 Flags:
@@ -70,7 +75,7 @@ export class CliUsageError extends Error {
 }
 
 export interface ParsedCli {
-  command: 'chat' | 'run' | 'doctor';
+  command: 'chat' | 'run' | 'doctor' | 'acp';
   prompt?: string | undefined;
   model?: string | undefined;
   effort?: string | undefined;
@@ -179,7 +184,13 @@ export function parseCliArgs(argv: readonly string[]): ParsedCli {
     parsed.command = 'doctor';
     return parsed;
   }
-  throw new CliUsageError(`Comando desconhecido: ${first}. Use "ninho", "ninho run" ou "ninho doctor".`);
+  if (first === 'acp') {
+    parsed.command = 'acp';
+    return parsed;
+  }
+  throw new CliUsageError(
+    `Comando desconhecido: ${first}. Use "ninho", "ninho run", "ninho acp" ou "ninho doctor".`,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -293,6 +304,8 @@ export function applySlashCommand(
           `hooks=${session.hooksCount} verifyOnStop=${session.verifyOnStopEnabled ? 'sim' : 'não'} ` +
           `br-sp=${session.brSpEnabled ? `sim (auditoria: ${audit ?? '—'})` : 'não'} ` +
           `bridge=${session.bridgeActive ? 'ativa' : 'inativa'} ` +
+          `skills=${session.skillsIndex.length} ` +
+          `mcp=${session.mcpServerCount}${session.mcpServerCount > 0 ? ` (${session.mcpConnectedServers.length} conectado(s))` : ''} ` +
           `turnos=${totals.turns} custo=R$ ${totals.costBrl.toFixed(4)} ` +
           `tools=R$ ${totals.toolCostBrl.toFixed(4)} (${totals.toolCalls} chamadas) ` +
           `in=${totals.inputTokens} out=${totals.outputTokens}\n${session.meterLine()}`,
@@ -332,6 +345,12 @@ export interface DoctorChecks {
   flexFallback: boolean;
   flexMaxRetries: number;
   bridgeBinDir: string | null;
+  /** Skills descobertas (built-in + workspace + .ninho/skills). */
+  skillsDiscovered: number;
+  /** Servidores MCP configurados (nunca entram no prefixo do modelo). */
+  mcpServersConfigured: number;
+  /** Disclosure progressiva de AGENTS.md/SKILL.md ativa. */
+  skillsEnabled: boolean;
 }
 
 /** Relatório determinístico do doctor (testável sem ambiente real). */
@@ -347,6 +366,9 @@ export function buildDoctorReport(checks: DoctorChecks): string {
   lines.push(`modelo efetivo: ${checks.model} | effort: ${checks.effort} | trust: ${checks.trust} | perfil: ${checks.profile}`);
   lines.push(`br-sp: ${checks.brSp ? `sim (auditoria audit-br-sp.jsonl)` : 'não'} | tier: ${checks.serviceTier} | flex fallback: ${checks.flexFallback ? `sim (${checks.flexMaxRetries} retentativas)` : 'desativado'}`);
   lines.push(`tools nativas (bin/ninho-*): ${checks.bridgeBinDir ?? 'NÃO ENCONTRADO'}`);
+  lines.push(
+    `skills: ${checks.skillsEnabled ? `${String(checks.skillsDiscovered)} descoberta(s)` : 'desativadas (skillsEnabled=false)'} | servidores MCP: ${String(checks.mcpServersConfigured)} (via ninho-mcp, zero bloat no prefixo)`,
+  );
   lines.push(`baseUrl: ${checks.baseUrl}`);
   return lines.join('\n');
 }
@@ -612,6 +634,41 @@ async function runHeadless(parsed: ParsedCli, deps: RunCliDeps): Promise<number>
   }
 }
 
+/**
+ * Servidor ACP v1 sobre stdio (`ninho acp`): o stdout carrega EXCLUSIVAMENTE
+ * linhas JSON-RPC 2.0 — nenhum banner, log ou telemetria pode passar por ele
+ * (logs de diagnóstico do servidor vão ao stderr).
+ */
+async function runAcp(parsed: ParsedCli, deps: RunCliDeps): Promise<number> {
+  const cwd = resolve(deps.cwd ?? parsed.cwd ?? process.cwd());
+  const overrides: ConfigOverrides = {};
+  if (parsed.model !== undefined) overrides.model = parsed.model;
+  if (parsed.effort !== undefined) overrides.reasoningEffort = parsed.effort as ReasoningEffort;
+  if (parsed.context !== undefined) overrides.reasoningContext = parsed.context as ReasoningContext;
+  if (parsed.trust !== undefined) overrides.trust = parsed.trust as TrustMode;
+  if (parsed.flexFallback !== undefined) overrides.flexFallback = parsed.flexFallback;
+  if (parsed.verify === true) overrides.verifyOnStop = true;
+  if (parsed.profile !== undefined) {
+    if (parsed.profile === 'auto') {
+      overrides.autoProfile = true;
+    } else if (parsed.profile === 'freehand' || parsed.profile === 'guided') {
+      overrides.profile = parsed.profile;
+      overrides.autoProfile = false;
+    } else {
+      throw new CliUsageError(`--profile inválido: ${parsed.profile}. Opções: auto, freehand, guided.`);
+    }
+  }
+  const config = loadConfig({
+    cwd,
+    ...(deps.homeDir !== undefined ? { homeDir: deps.homeDir } : {}),
+    ...(deps.env !== undefined ? { env: deps.env } : {}),
+    overrides,
+  });
+  const effectiveConfig = { ...config, model: String(resolveEffectiveModel(config.model, parsed.brSp === true)) };
+  await runAcpStdioServer({ baseConfig: effectiveConfig, cwd });
+  return 0;
+}
+
 /** Diagnóstico de ambiente. */
 async function runDoctor(parsed: ParsedCli, deps: RunCliDeps): Promise<number> {
   const out = deps.out ?? process.stdout;
@@ -647,6 +704,14 @@ async function runDoctor(parsed: ParsedCli, deps: RunCliDeps): Promise<number> {
     flexFallback: config.flexFallback,
     flexMaxRetries: config.flexMaxRetries,
     bridgeBinDir: typeof Bun !== 'undefined' ? pathToBridges() : null,
+    skillsDiscovered: config.skillsEnabled
+      ? discoverSkills({
+          workspaceDir: cwd,
+          ...(config.builtInSkillsDir !== undefined ? { builtInSkillsDir: config.builtInSkillsDir } : {}),
+        }).length
+      : 0,
+    mcpServersConfigured: Object.keys(config.mcpServers).length,
+    skillsEnabled: config.skillsEnabled,
   });
   write(out, `${report}\n`);
   // Segurança: a chave NUNCA é impressa — apenas o booleano acima.
@@ -672,6 +737,8 @@ export async function runCli(argv: readonly string[], deps: RunCliDeps = {}): Pr
         return await runDoctor(parsed, deps);
       case 'run':
         return await runHeadless(parsed, deps);
+      case 'acp':
+        return await runAcp(parsed, deps);
       case 'chat':
       default:
         return await runChat(parsed, deps);

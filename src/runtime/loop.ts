@@ -17,8 +17,20 @@
 import { copyFileSync, existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { ensureSessionDir, resolveEffectiveModel, type NinhoConfig } from '../config.ts';
-import { BridgeServer, type BridgeToolUsageEvent } from '../hands/bridge-server.ts';
+import {
+  BridgeServer,
+  type BridgeMcpRequest,
+  type BridgeToolHandlers,
+  type BridgeToolResult,
+  type BridgeToolUsageEvent,
+} from '../hands/bridge-server.ts';
 import { bridgeHandlersFromService, type NativeToolsService } from '../provider/native-tools.ts';
+import { McpBridge, McpBridgeError, type McpToolSummary } from '../extensions/mcp-bridge.ts';
+import {
+  buildProgressiveContextBlock,
+  type ProgressiveContext,
+  type SkillIndexEntry,
+} from '../extensions/skills.ts';
 import type { BrSpAuditLogger } from '../provider/audit.ts';
 import type {
   ApprovalPromptFn,
@@ -258,6 +270,25 @@ function canonicalItemsFromOutput(
 
 const EMPTY_USAGE: TokenUsage = { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
 
+/**
+ * Handlers placeholder das rotas nativas (`/search`, `/data-ocean`, `/ocr`,
+ * `/image`) para sessões sem `NativeToolsService` (ex.: só MCP, sem chave).
+ * Devolvem erro claro em vez de derrubar a ponte.
+ */
+function stubNativeHandlers(): BridgeToolHandlers {
+  const unavailable = (operation: BridgeToolResult['operation']): BridgeToolResult => ({
+    ok: false,
+    operation,
+    error: 'tools nativas Maritaca não disponíveis nesta sessão (sem NativeToolsService)',
+  });
+  return {
+    webSearch: async () => unavailable('search'),
+    dataOcean: async () => unavailable('data_ocean'),
+    ocr: async () => unavailable('ocr'),
+    imageGeneration: async () => unavailable('image'),
+  };
+}
+
 export class AgentSession {
   readonly sessionId: string;
   readonly sessionDir: string;
@@ -279,6 +310,10 @@ export class AgentSession {
   private readonly brSp: boolean;
   private readonly auditLogger: BrSpAuditLogger | undefined;
   private bridge: BridgeServer | undefined;
+  /** Bridge MCP (preguiçoso: 0 processos até o primeiro `ninho-mcp`). */
+  private readonly mcpBridge: McpBridge | undefined;
+  /** Bloco de disclosure progressivo (AGENTS.md + índice de skills), fixo por sessão. */
+  private readonly progressiveContext: ProgressiveContext | undefined;
   private readonly hookRunner: HookRunner;
 
   private model: MaritacaModel;
@@ -340,55 +375,86 @@ export class AgentSession {
       this.vault.load();
     }
 
-    if (this.nativeTools !== undefined && options.disableBridge !== true) {
-      const handlers = bridgeHandlersFromService(this.nativeTools);
+    // Disclosure progressiva (AGENTS.md + índice enxuto de skills): construída
+    // UMA vez por sessão e anexada ao system prompt de ambos os perfis — os
+    // bytes são estáveis entre turnos (requisito do cache de prefixo de 90%).
+    this.progressiveContext =
+      this.config.skillsEnabled === false
+        ? undefined
+        : buildProgressiveContextBlock({
+            workspaceDir: this.workspaceDir,
+            ...(this.config.builtInSkillsDir !== undefined
+              ? { builtInSkillsDir: this.config.builtInSkillsDir }
+              : {}),
+          });
+
+    // Bridge MCP: preguiçoso — NENHUM processo filho nasce aqui, e nenhum
+    // nome/schema de tool entra em `instructions`/`tools` (zero bloat no
+    // prefixo estático; consulta só via `ninho-mcp list|describe|call`).
+    this.mcpBridge =
+      Object.keys(this.config.mcpServers).length > 0 ? new McpBridge(this.config.mcpServers) : undefined;
+
+    if (
+      (this.nativeTools !== undefined || this.mcpBridge !== undefined) &&
+      options.disableBridge !== true
+    ) {
+      const handlers: BridgeToolHandlers =
+        this.nativeTools !== undefined
+          ? bridgeHandlersFromService(this.nativeTools)
+          : stubNativeHandlers();
       // Rotas de subagentes: custos entram no medidor pai via spawnWorker/
       // verifyResult (o resultado da ponte NÃO repassa custo — evita dupla
-      // contabilização no `emitUsage`).
-      handlers.worker = async (req) => {
-        const result = await this.spawnWorker({
-          task: req.task,
-          ...(req.workerId !== undefined ? { workerId: req.workerId } : {}),
-          ...(req.mode !== undefined ? { mode: req.mode } : {}),
-        });
-        return {
-          ok: true,
-          operation: 'worker',
-          model: result.model,
-          summary: result.text.length > 1200 ? `${result.text.slice(0, 1200)}\n… [truncado]` : result.text,
-          data: {
-            workerId: result.workerId,
-            mode: result.mode,
-            profile: result.profile,
-            steps: result.steps,
-            reasoningTrace: result.reasoningTrace,
-            sessionDir: result.sessionDir,
-            durationMs: result.durationMs,
-          },
+      // contabilização no `emitUsage`). Só existem com tools nativas na
+      // sessão (exigem apiKey).
+      if (this.nativeTools !== undefined) {
+        handlers.worker = async (req) => {
+          const result = await this.spawnWorker({
+            task: req.task,
+            ...(req.workerId !== undefined ? { workerId: req.workerId } : {}),
+            ...(req.mode !== undefined ? { mode: req.mode } : {}),
+          });
+          return {
+            ok: true,
+            operation: 'worker',
+            model: result.model,
+            summary: result.text.length > 1200 ? `${result.text.slice(0, 1200)}\n… [truncado]` : result.text,
+            data: {
+              workerId: result.workerId,
+              mode: result.mode,
+              profile: result.profile,
+              steps: result.steps,
+              reasoningTrace: result.reasoningTrace,
+              sessionDir: result.sessionDir,
+              durationMs: result.durationMs,
+            },
+          };
         };
-      };
-      handlers.verify = async (req) => {
-        const verdict = await this.verifyResult({
-          request: req.request,
-          ...(req.diff !== undefined ? { diff: req.diff } : {}),
-          ...(req.outputs !== undefined ? { outputs: req.outputs } : {}),
-          ...(req.workspaceSummary !== undefined ? { workspaceSummary: req.workspaceSummary } : {}),
-          ...(req.model !== undefined ? { model: req.model } : {}),
-        });
-        return {
-          ok: true,
-          operation: 'verify',
-          model: verdict.model,
-          summary: verdict.summary,
-          data: {
-            passed: verdict.passed,
-            score: verdict.score,
-            issues: verdict.issues,
-            suggestions: verdict.suggestions,
-            durationMs: verdict.durationMs,
-          },
+        handlers.verify = async (req) => {
+          const verdict = await this.verifyResult({
+            request: req.request,
+            ...(req.diff !== undefined ? { diff: req.diff } : {}),
+            ...(req.outputs !== undefined ? { outputs: req.outputs } : {}),
+            ...(req.workspaceSummary !== undefined ? { workspaceSummary: req.workspaceSummary } : {}),
+            ...(req.model !== undefined ? { model: req.model } : {}),
+          });
+          return {
+            ok: true,
+            operation: 'verify',
+            model: verdict.model,
+            summary: verdict.summary,
+            data: {
+              passed: verdict.passed,
+              score: verdict.score,
+              issues: verdict.issues,
+              suggestions: verdict.suggestions,
+              durationMs: verdict.durationMs,
+            },
+          };
         };
-      };
+      }
+      if (this.mcpBridge !== undefined) {
+        handlers.mcp = async (req) => this.handleMcpBridgeRequest(req);
+      }
       this.bridge = new BridgeServer({
         handlers,
         onToolUsage: (event) => this.recordBridgeUsage(event),
@@ -512,6 +578,36 @@ export class AgentSession {
     return this.bridge !== undefined;
   }
 
+  /** Nomes dos servidores MCP configurados (ordem alfabética). */
+  get mcpServerNames(): string[] {
+    return this.mcpBridge?.listServers() ?? [];
+  }
+
+  /** Quantidade de servidores MCP configurados. */
+  get mcpServerCount(): number {
+    return this.mcpServerNames.length;
+  }
+
+  /** Servidores MCP com conexão já estabelecida (diagnóstico/status). */
+  get mcpConnectedServers(): string[] {
+    return this.mcpBridge?.connectedServers() ?? [];
+  }
+
+  /** Índice enxuto de skills descobertas (NUNCA inclui corpos). */
+  get skillsIndex(): SkillIndexEntry[] {
+    return this.progressiveContext?.skills ?? [];
+  }
+
+  /** Caminho do AGENTS.md raiz embutido no system prompt (quando existe). */
+  get rootAgentsPath(): string | undefined {
+    return this.progressiveContext?.rootAgentsPath;
+  }
+
+  /** Bloco estático de disclosure progressiva anexado às instructions. */
+  get progressiveContextBlock(): string {
+    return this.progressiveContext?.block ?? '';
+  }
+
   setModel(model: MaritacaModel): void {
     if (model === this.model) return;
     this.model = model;
@@ -543,7 +639,8 @@ export class AgentSession {
   }
 
   /**
-   * Encerra recursos da sessão: para o `BridgeServer` e libera a hand.
+   * Encerra recursos da sessão: para o `BridgeServer`, descarta o bridge MCP
+   * (nenhum processo de servidor MCP fica órfão) e libera a hand.
    * Idempotente e seguro para chamar em `finally`.
    */
   async dispose(): Promise<void> {
@@ -552,10 +649,67 @@ export class AgentSession {
     if (bridge !== undefined) {
       await bridge.stop();
     }
+    if (this.mcpBridge !== undefined) {
+      await this.mcpBridge.dispose();
+    }
     await this.hand.dispose();
   }
 
   // -- Ponte IPC local (tools nativas sem expor a API key) ------------------
+
+  /**
+   * Rota MCP da ponte (`POST /mcp` → `ninho-mcp list|describe|call`).
+   * Conexões aos servidores nascem AQUI (preguiçoso) — nunca no construtor.
+   */
+  private async handleMcpBridgeRequest(req: BridgeMcpRequest): Promise<BridgeToolResult> {
+    const bridge = this.mcpBridge;
+    if (bridge === undefined) {
+      return { ok: false, operation: 'mcp', error: 'nenhum servidor MCP configurado nesta sessão' };
+    }
+    try {
+      if (req.action === 'list') {
+        const tools: McpToolSummary[] = await bridge.listTools(req.server);
+        const servers = [...new Set(tools.map((tool) => tool.server))].sort();
+        return {
+          ok: true,
+          operation: 'mcp',
+          summary: `${String(tools.length)} tool(s) em ${servers.length > 0 ? servers.join(', ') : 'nenhum servidor'}`,
+          data: { action: 'list', tools },
+        };
+      }
+      const server = req.server ?? '';
+      const tool = req.tool ?? '';
+      if (server.length === 0 || tool.length === 0) {
+        return { ok: false, operation: 'mcp', error: `action '${req.action}' exige 'server' e 'tool'` };
+      }
+      if (req.action === 'describe') {
+        const descriptor = await bridge.describeTool(server, tool);
+        return {
+          ok: true,
+          operation: 'mcp',
+          summary: `${server}:${descriptor.name} — ${descriptor.description}`,
+          data: { action: 'describe', descriptor },
+        };
+      }
+      const call = await bridge.callTool(server, tool, req.args);
+      const ok = !call.isError;
+      return {
+        ok,
+        operation: 'mcp',
+        summary: call.text,
+        data: { action: 'call', call },
+        ...(ok ? {} : { error: `tool '${tool}' do servidor '${server}' retornou isError: true` }),
+      };
+    } catch (error) {
+      const message =
+        error instanceof McpBridgeError
+          ? error.message
+          : error instanceof Error
+            ? error.message
+            : String(error);
+      return { ok: false, operation: 'mcp', error: message };
+    }
+  }
 
   /** Uso de tool nativa via ponte → medidor da sessão + evento no log. */
   private recordBridgeUsage(event: BridgeToolUsageEvent): void {
@@ -851,6 +1005,13 @@ export class AgentSession {
           }
         : freehandProfile(this.sessionDir);
 
+    // Disclosure progressiva (AGENTS.md + índice de skills): construída UMA
+    // vez no construtor e anexada como sufixo estático — os bytes são
+    // idênticos em TODOS os turnos (nada dinâmico entra aqui).
+    const progressiveBlock = this.progressiveContext?.block ?? '';
+    const fullInstructions =
+      progressiveBlock.length > 0 ? `${instructions}\n\n${progressiveBlock}` : instructions;
+
     const stats = {
       steps: 0,
       transcriptEdits: 0,
@@ -934,7 +1095,7 @@ export class AgentSession {
           {
             model: this.model,
             input: [...this.transcript.items],
-            instructions,
+            instructions: fullInstructions,
             tools,
             reasoning: {
               effort: this.effort,

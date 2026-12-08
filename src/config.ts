@@ -13,6 +13,7 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { resolve as resolvePath } from 'node:path';
 import { parseDeclarativeHooks, type DeclarativeHookConfig } from './runtime/hooks.ts';
+import { parseMcpServersConfig, type McpServersMap } from './extensions/mcp-bridge.ts';
 import type {
   HarnessProfile,
   MaritacaModel,
@@ -57,6 +58,15 @@ export interface NinhoConfig {
   flexFallback: boolean;
   /** Flex: retentativas extras após a primeira falha (total = n + 1). */
   flexMaxRetries: number;
+  /**
+   * Servidores MCP da sessão (`ninho-mcp list|describe|call`). NUNCA entra
+   * no prefixo do modelo — zero bloat de schema (PLAN.md §3.6).
+   */
+  mcpServers: McpServersMap;
+  /** Progressive disclosure de AGENTS.md/SKILL.md no system prompt. */
+  skillsEnabled: boolean;
+  /** Sobrescreve o diretório das skills built-in (padrão: `skills/` do repo). */
+  builtInSkillsDir?: string | undefined;
 }
 
 export const DEFAULT_CONFIG: NinhoConfig = {
@@ -77,6 +87,8 @@ export const DEFAULT_CONFIG: NinhoConfig = {
   sessionsDir: '.ninho/sessions',
   flexFallback: true,
   flexMaxRetries: 4,
+  mcpServers: {},
+  skillsEnabled: true,
 };
 
 /** Subconjunto do config aceito nos arquivos `config.json`. */
@@ -100,6 +112,9 @@ export type ConfigFile = Partial<
     | 'sessionsDir'
     | 'flexFallback'
     | 'flexMaxRetries'
+    | 'mcpServers'
+    | 'skillsEnabled'
+    | 'builtInSkillsDir'
   >
 >;
 
@@ -173,6 +188,19 @@ export function parseConfigFile(raw: unknown): ConfigFile {
   if (typeof obj['flexFallback'] === 'boolean') out.flexFallback = obj['flexFallback'];
   const flexRetries = pickInt(obj['flexMaxRetries'], 0, 10);
   if (flexRetries !== undefined) out.flexMaxRetries = flexRetries;
+  // mcpServers: config inválido é ignorado silenciosamente (convenção do
+  // parser — a camada de baixo prevalece), igual às demais chaves.
+  if (obj['mcpServers'] !== undefined) {
+    try {
+      out.mcpServers = parseMcpServersConfig(obj['mcpServers']);
+    } catch {
+      // ignora mapa inválido
+    }
+  }
+  if (typeof obj['skillsEnabled'] === 'boolean') out.skillsEnabled = obj['skillsEnabled'];
+  if (typeof obj['builtInSkillsDir'] === 'string' && obj['builtInSkillsDir'].length > 0) {
+    out.builtInSkillsDir = obj['builtInSkillsDir'];
+  }
   return out;
 }
 
@@ -269,6 +297,14 @@ export function loadConfig(options: LoadConfigOptions = {}): NinhoConfig {
     ? (overrides.autoProfile ?? false)
     : (merged.autoProfile ?? true);
 
+  // mcpServers: mesclagem por nome de servidor — o projeto sobrepõe o global
+  // apenas no servidor de mesmo nome (não descarta os demais).
+  const mcpServers: McpServersMap = {
+    ...(globalFile.mcpServers ?? {}),
+    ...(projectFile.mcpServers ?? {}),
+    ...(merged.mcpServers ?? {}),
+  };
+
   return {
     ...DEFAULT_CONFIG,
     ...merged,
@@ -276,18 +312,62 @@ export function loadConfig(options: LoadConfigOptions = {}): NinhoConfig {
     hooks: merged.hooks ?? [],
     verifyOnStop: merged.verifyOnStop ?? DEFAULT_CONFIG.verifyOnStop,
     maxStopRetries: merged.maxStopRetries ?? DEFAULT_CONFIG.maxStopRetries,
+    mcpServers,
+    skillsEnabled: merged.skillsEnabled ?? DEFAULT_CONFIG.skillsEnabled,
+    ...(merged.builtInSkillsDir !== undefined ? { builtInSkillsDir: merged.builtInSkillsDir } : {}),
     apiKey: merged.apiKey ?? '',
   };
 }
 
+/** Nome de chave `env`/`header` que carrega segredo (case-insensitive). */
+const SECRET_KEY_PATTERN =
+  /(?:^|[_-])(?:api_?key|key|secret|token|passwd|password|pwd|private_?key|access_?key|client_?secret|credential|credentials|authorization|auth|cookie|session)(?:$|[_-])/i;
+
+/**
+ * Copia o mapa de servidores MCP com valores de `env` e `headers`
+ * secret-like substituídos por marcador — parte do contrato de
+ * `redactConfig` (nunca serializar segredos).
+ */
+function redactMcpServers(servers: McpServersMap): McpServersMap {
+  const out: McpServersMap = {};
+  for (const [name, config] of Object.entries(servers)) {
+    if ('command' in config) {
+      out[name] = {
+        ...config,
+        ...(config.env !== undefined
+          ? { env: redactStringRecord(config.env) }
+          : {}),
+      };
+    } else {
+      out[name] = {
+        ...config,
+        ...(config.headers !== undefined
+          ? { headers: redactStringRecord(config.headers) }
+          : {}),
+      };
+    }
+  }
+  return out;
+}
+
+function redactStringRecord(record: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(record)) {
+    out[key] = SECRET_KEY_PATTERN.test(key) ? '[REDACTED]' : value;
+  }
+  return out;
+}
+
 /**
  * Copia o config com a `apiKey` substituída por marcador — obrigatório antes
- * de qualquer serialização/log do config.
+ * de qualquer serialização/log do config. Segredos em `env`/`headers` de
+ * `mcpServers` são redatados com o mesmo rigor.
  */
 export function redactConfig(config: NinhoConfig): NinhoConfig & { apiKey: string } {
   return {
     ...config,
     apiKey: config.apiKey.length > 0 ? '[REDACTED]' : '',
+    mcpServers: redactMcpServers(config.mcpServers),
   };
 }
 

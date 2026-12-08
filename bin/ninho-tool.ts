@@ -11,6 +11,7 @@ import path from 'node:path';
 import type {
   BridgeDataOceanRequest,
   BridgeImageRequest,
+  BridgeMcpRequest,
   BridgeOcrRequest,
   BridgeSearchRequest,
   BridgeToolResult,
@@ -37,7 +38,7 @@ function formatBrl(value: number | undefined): string {
 // Parser de argumentos
 // ---------------------------------------------------------------------------
 
-type Subcommand = 'search' | 'data-ocean' | 'ocr' | 'image' | 'worker' | 'verify';
+type Subcommand = 'search' | 'data-ocean' | 'ocr' | 'image' | 'worker' | 'verify' | 'mcp';
 
 const HELP: Record<Subcommand, string> = {
   search: `uso: ninho-search "<query>" [--allow d1,d2] [--block d3] [--model S5|S5-nano] [--out file.json] [--json]`,
@@ -46,6 +47,9 @@ const HELP: Record<Subcommand, string> = {
   image: `uso: ninho-image "<prompt>" [--ref img1.png] [--ref img2.png] [--out saida.png] [--model S5|S5-nano] [--json]`,
   worker: `uso: ninho-worker "<tarefa>" [--mode nano|flex] [--id w1] [--json]`,
   verify: `uso: ninho-verify "<pedido>" [--outputs <texto>] [--model S5] [--json]`,
+  mcp: `uso: ninho-mcp list [server] [--json]
+      ninho-mcp describe <server> <tool> [--json]
+      ninho-mcp call <server> <tool> ['<json>'] [--json]`,
 };
 
 interface ParsedInvocation {
@@ -214,6 +218,67 @@ function buildVerify(parsed: ParsedInvocation): { endpoint: string; body: Bridge
   return { endpoint: '/verify', body };
 }
 
+/**
+ * Parse dos argumentos JSON da tool. Tenta o texto puro; se falhar e houver
+ * aspas escapadas (`\"`), tenta de novo sem o escape — no Windows, a camada
+ * `pwsh -Command` + wrapper `.cmd` preserva `{\"chave\":...}` mas REMOVE as
+ * aspas simples de `'{"chave":...}'`. A recuperação cobre os dois mundos.
+ */
+function parseToolArgs(raw: string): { ok: true; args: Record<string, unknown> } | { ok: false; error: string } {
+  const attempt = (text: string): unknown | undefined => {
+    try {
+      return JSON.parse(text) as unknown;
+    } catch {
+      return undefined;
+    }
+  };
+  let parsed = attempt(raw);
+  if (parsed === undefined && raw.includes('\\"')) {
+    parsed = attempt(raw.replaceAll('\\"', '"'));
+  }
+  if (parsed === undefined) {
+    return {
+      ok: false,
+      error:
+        `argumentos da tool não são JSON válido: '${raw.slice(0, 120)}'. ` +
+        `No Windows/PowerShell escape as aspas: '{\\"chave\\":\\"valor\\"}'`,
+    };
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, error: `argumentos da tool devem ser um objeto JSON (recebido: ${raw.slice(0, 80)})` };
+  }
+  return { ok: true, args: parsed as Record<string, unknown> };
+}
+
+function buildMcp(parsed: ParsedInvocation): { endpoint: string; body: BridgeMcpRequest } {
+  const action = parsed.positionals[0];
+  if (action !== 'list' && action !== 'describe' && action !== 'call') {
+    fail(
+      `ação inválida: "${action ?? '(ausente)'}". Uso:\n${HELP.mcp}`,
+      EXIT_USAGE,
+    );
+  }
+  const body: BridgeMcpRequest = { action };
+  if (action === 'list') {
+    const server = parsed.positionals[1];
+    if (server !== undefined) body.server = server;
+    return { endpoint: '/mcp', body };
+  }
+  const server = requirePositional(parsed.positionals, 1, `o nome do servidor MCP (ninho-mcp ${action} <server> <tool>)`);
+  const tool = requirePositional(parsed.positionals, 2, `o nome da tool (ninho-mcp ${action} <server> <tool>)`);
+  body.server = server;
+  body.tool = tool;
+  if (action === 'call') {
+    const rawArgs = parsed.positionals[3];
+    if (rawArgs !== undefined) {
+      const result = parseToolArgs(rawArgs);
+      if (!result.ok) fail(result.error, EXIT_USAGE);
+      body.args = result.args;
+    }
+  }
+  return { endpoint: '/mcp', body };
+}
+
 // ---------------------------------------------------------------------------
 // Saída humana
 // ---------------------------------------------------------------------------
@@ -225,6 +290,7 @@ const LABELS: Record<BridgeToolResult['operation'], string> = {
   image: 'geração de imagem',
   worker: 'worker (subagente)',
   verify: 'verifier independente',
+  mcp: 'mcp',
 };
 
 function printHuman(result: BridgeToolResult, subcommand: Subcommand): void {
@@ -237,6 +303,41 @@ function printHuman(result: BridgeToolResult, subcommand: Subcommand): void {
   const brl = formatBrl(result.costBrl);
   if (brl !== '') console.log(brl);
   if (!result.ok && result.error !== undefined) console.error(`erro: ${result.error}`);
+}
+
+/** Saída humana do `ninho-mcp` (list/describe/call). */
+function printMcpHuman(result: BridgeToolResult): void {
+  if (!result.ok) {
+    console.error(`[ninho-mcp] falhou: ${result.error ?? 'erro desconhecido'}`);
+    return;
+  }
+  const data = (result.data ?? {}) as {
+    action?: string;
+    tools?: Array<{ server: string; name: string; description: string }>;
+    descriptor?: { server: string; name: string; description: string; inputSchema: unknown };
+    call?: { server: string; tool: string; isError: boolean; text: string };
+  };
+  if (data.tools !== undefined) {
+    console.log(`[ninho-mcp] ${data.tools.length} tool(s) disponível(is):`);
+    for (const tool of data.tools) {
+      const description = tool.description.length > 0 ? ` — ${tool.description}` : '';
+      console.log(`  ${tool.server}:${tool.name}${description}`);
+    }
+    return;
+  }
+  if (data.descriptor !== undefined) {
+    const d = data.descriptor;
+    console.log(`[ninho-mcp] ${d.server}:${d.name}`);
+    if (d.description.length > 0) console.log(d.description);
+    console.log(JSON.stringify(d.inputSchema, null, 2));
+    return;
+  }
+  if (data.call !== undefined) {
+    console.log(`[ninho-mcp] ${data.call.server}:${data.call.tool} ${data.call.isError ? '(isError)' : 'ok'}`);
+    console.log(data.call.text);
+    return;
+  }
+  if (result.summary !== undefined) console.log(result.summary);
 }
 
 // ---------------------------------------------------------------------------
@@ -293,6 +394,17 @@ async function main(): Promise<void> {
   if (parsed.help) {
     console.log(HELP[parsed.subcommand]);
     process.exit(0);
+  }
+
+  if (parsed.subcommand === 'mcp') {
+    const built = buildMcp(parsed);
+    const result = await callBridge(built.endpoint, built.body);
+    if (parsed.json) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      printMcpHuman(result);
+    }
+    process.exit(result.ok ? 0 : EXIT_BRIDGE);
   }
 
   const built =

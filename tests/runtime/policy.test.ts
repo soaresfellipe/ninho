@@ -98,6 +98,11 @@ describe('classifyCommandRisk — low', () => {
     'ninho-ocr docs/projeto.pdf --effort advanced',
     'ninho-data-ocean "qual o IPCA de novembro?" --out saida.md',
     'Get-Content a.txt | Select-String padrao',
+    // Bridge MCP: list/describe são somente leitura (zero-bloat, sob demanda).
+    'ninho-mcp list',
+    'ninho-mcp list mock24',
+    'ninho-mcp list mock24 --json',
+    'ninho-mcp describe mock24 echo',
   ];
 
   for (const command of lowCases) {
@@ -126,6 +131,9 @@ describe('classifyCommandRisk — medium', () => {
     // ninho-image grava arquivo de imagem (dentro do workspace): medium.
     'ninho-image "logo do projeto em aquarela"',
     'ninho-image "gráfico" --out artifacts/grafico.png',
+    // Bridge MCP: `call` executa tool externa arbitrária — medium por padrão.
+    'ninho-mcp call mock24 echo \'{"message":"olá mcp"}\'',
+    'ninho-mcp list > lista.txt',
   ];
 
   for (const command of mediumCases) {
@@ -181,6 +189,8 @@ describe('classifyCommandRisk — high', () => {
     ['ninho-ocr docs/projeto.pdf --out C:\\Other\\extracao.md', /fora do workspace/],
     ['ninho-image "logo" --out D:\\tmp\\logo.png', /fora do workspace/],
     ['ninho-search "ipca" --out ..\\vazou.json', /fora do workspace/],
+    // Encadeamento destrutivo derruba `ninho-mcp` para high mesmo com list.
+    ['ninho-mcp list && rm -rf /', /remoção recursiva/],
   ];
 
   for (const [command, reasonPattern] of highCases) {

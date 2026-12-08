@@ -227,8 +227,11 @@ describe('BridgeServer (unitários)', () => {
   });
 
   test('rota desconhecida responde 404 e método errado responde 405', async () => {
-    const notFound = await fetch(`${server.url}/mcp`, { headers: { authorization: authHeader(token) } });
+    const notFound = await fetch(`${server.url}/rota-que-nao-existe`, { headers: { authorization: authHeader(token) } });
     expect(notFound.status).toBe(404);
+    // `/mcp` agora é rota real: método errado (GET) responde 405.
+    const wrongMethodMcp = await fetch(`${server.url}/mcp`, { headers: { authorization: authHeader(token) } });
+    expect(wrongMethodMcp.status).toBe(405);
     const wrongMethod = await fetch(`${server.url}/search`, { headers: { authorization: authHeader(token) } });
     expect(wrongMethod.status).toBe(405);
   });

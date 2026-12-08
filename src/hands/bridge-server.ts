@@ -21,7 +21,7 @@ import type { TokenUsage } from '../types.ts';
 // Contratos da ponte (wire format)
 // ---------------------------------------------------------------------------
 
-export type BridgeOperation = 'search' | 'data_ocean' | 'ocr' | 'image' | 'worker' | 'verify';
+export type BridgeOperation = 'search' | 'data_ocean' | 'ocr' | 'image' | 'worker' | 'verify' | 'mcp';
 
 export interface BridgeSearchRequest {
   query: string;
@@ -73,6 +73,17 @@ export interface BridgeVerifyRequest {
   model?: string;
 }
 
+/** Requisição da rota `POST /mcp` (zero-bloat: sob demanda, sem schema no prefixo). */
+export interface BridgeMcpRequest {
+  action: 'list' | 'describe' | 'call';
+  /** Obrigatório em `describe`/`call`; em `list`, lista todos quando ausente. */
+  server?: string;
+  /** Obrigatório em `describe`/`call`. */
+  tool?: string;
+  /** Argumentos JSON da tool (apenas `call`). */
+  args?: Record<string, unknown>;
+}
+
 /** Resultado estruturado devolvido por qualquer handler da ponte. */
 export interface BridgeToolResult {
   ok: boolean;
@@ -112,6 +123,8 @@ export interface BridgeToolHandlers {
   worker?(req: BridgeWorkerRequest): Promise<BridgeToolResult>;
   /** Opcional: verifier independente (registrado pelo loop quando habilitado). */
   verify?(req: BridgeVerifyRequest): Promise<BridgeToolResult>;
+  /** Opcional: bridge MCP (registrado pelo loop quando há servidores). */
+  mcp?(req: BridgeMcpRequest): Promise<BridgeToolResult>;
 }
 
 export interface BridgeServerOptions {
@@ -209,8 +222,10 @@ export class BridgeServer {
         return this.run('worker', request, (body) => this.validateWorker(body));
       case 'POST /verify':
         return this.run('verify', request, (body) => this.validateVerify(body));
+      case 'POST /mcp':
+        return this.run('mcp', request, (body) => this.validateMcp(body));
       default:
-        if (url.pathname === '/health' || url.pathname === '/search' || url.pathname === '/data-ocean' || url.pathname === '/ocr' || url.pathname === '/image' || url.pathname === '/worker' || url.pathname === '/verify') {
+        if (url.pathname === '/health' || url.pathname === '/search' || url.pathname === '/data-ocean' || url.pathname === '/ocr' || url.pathname === '/image' || url.pathname === '/worker' || url.pathname === '/verify' || url.pathname === '/mcp') {
           return json(405, { ok: false, error: `método ${request.method} não suportado para ${url.pathname}` });
         }
         return json(404, { ok: false, error: `rota desconhecida: ${url.pathname}` });
@@ -264,6 +279,12 @@ export class BridgeServer {
           return { ok: false, operation, error: 'handler verify não registrado nesta sessão' };
         }
         return this.handlers.verify(req as BridgeVerifyRequest);
+      }
+      case 'mcp': {
+        if (this.handlers.mcp === undefined) {
+          return { ok: false, operation, error: 'handler mcp não registrado nesta sessão' };
+        }
+        return this.handlers.mcp(req as BridgeMcpRequest);
       }
     }
   }
@@ -366,6 +387,41 @@ export class BridgeServer {
     if (typeof obj['outputs'] === 'string') req.outputs = obj['outputs'];
     if (typeof obj['workspaceSummary'] === 'string') req.workspaceSummary = obj['workspaceSummary'];
     if (typeof obj['model'] === 'string' && obj['model'].length > 0) req.model = obj['model'];
+    return { req };
+  }
+
+  private validateMcp(body: unknown): { error: string } | { req: BridgeMcpRequest } {
+    const obj = this.asObject(body);
+    if (obj === undefined) {
+      return { error: 'corpo deve ser um objeto { action, server?, tool?, args? }' };
+    }
+    const action = obj['action'];
+    if (action !== 'list' && action !== 'describe' && action !== 'call') {
+      return { error: `campo 'action' deve ser 'list' | 'describe' | 'call' (recebido: ${JSON.stringify(action)})` };
+    }
+    const req: BridgeMcpRequest = { action };
+    if (obj['server'] !== undefined) {
+      if (typeof obj['server'] !== 'string' || obj['server'].length === 0) {
+        return { error: "campo 'server' deve ser string não vazia" };
+      }
+      req.server = obj['server'];
+    }
+    if (obj['tool'] !== undefined) {
+      if (typeof obj['tool'] !== 'string' || obj['tool'].length === 0) {
+        return { error: "campo 'tool' deve ser string não vazia" };
+      }
+      req.tool = obj['tool'];
+    }
+    if (action === 'describe' || action === 'call') {
+      if (req.server === undefined) return { error: `action '${action}' exige 'server'` };
+      if (req.tool === undefined) return { error: `action '${action}' exige 'tool'` };
+    }
+    if (obj['args'] !== undefined) {
+      if (typeof obj['args'] !== 'object' || obj['args'] === null || Array.isArray(obj['args'])) {
+        return { error: "campo 'args' deve ser um objeto JSON" };
+      }
+      req.args = obj['args'] as Record<string, unknown>;
+    }
     return { req };
   }
 }

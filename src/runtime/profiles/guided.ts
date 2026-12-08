@@ -181,7 +181,7 @@ export function buildGuidedInstructions(params: BuildGuidedInstructionsParams): 
     : '`transcript.json` (dentro do diretório da sessão)';
   const shellName = params.platform === 'windows' ? 'PowerShell 7' : 'Bash';
   const nativeTools = params.enableNativeTools === true
-    ? `\nNo \`PATH\` há comandos nativos Maritaca, autenticados pela ponte local do Ninho: \`ninho-search "<query>"\` (busca web), \`ninho-data-ocean "<pergunta>" [--out arquivo.md]\` (dados com execução de código), \`ninho-ocr <arquivo>\` (PDFs/imagens) e \`ninho-image "<prompt>" [--out saida.png]\`. Prefira-os a reimplementar busca, OCR ou geração de imagem.\n`
+    ? `\nNo \`PATH\` há comandos nativos Maritaca, autenticados pela ponte local do Ninho: \`ninho-search "<query>"\` (busca web), \`ninho-data-ocean "<pergunta>" [--out arquivo.md]\` (dados com execução de código), \`ninho-ocr <arquivo>\` (PDFs/imagens), \`ninho-image "<prompt>" [--out saida.png]\` e \`ninho-mcp list [server] | describe <server> <tool> | call <server> <tool> '<json>'\` (tools MCP sob demanda). Prefira-os a reimplementar busca, OCR ou geração de imagem.\n`
     : '';
 
   return `Você é o Ninho, um agente de engenharia estruturado no terminal do usuário. Workspace: ${workspace}. Resolva a tarefa em passos curtos e verificáveis.

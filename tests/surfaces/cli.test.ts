@@ -54,6 +54,10 @@ describe('parseCliArgs', () => {
     expect(parseCliArgs(['doctor']).command).toBe('doctor');
   });
 
+  test('acp', () => {
+    expect(parseCliArgs(['acp']).command).toBe('acp');
+  });
+
   test('todas as flags suportadas', () => {
     const parsed = parseCliArgs([
       'run', 'tarefa',
@@ -190,10 +194,14 @@ describe('buildDoctorReport / runCli doctor', () => {
       flexFallback: true,
       flexMaxRetries: 4,
       bridgeBinDir: 'C:\\dev\\ninho\\bin',
+      skillsDiscovered: 3,
+      mcpServersConfigured: 0,
+      skillsEnabled: true,
     });
     expect(report).toContain('bun: 1.4.0');
     expect(report).toContain('pwsh.exe');
     expect(report).toContain('MARITACA_API_KEY configurada: sim');
+    expect(report).toContain('skills: 3 descoberta(s) | servidores MCP: 0');
     expect(report).not.toContain('sk-');
   });
 

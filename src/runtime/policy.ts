@@ -221,6 +221,11 @@ const LOW_SEGMENT_PATTERNS: readonly RegExp[] = [
   // (comandos do filho passam de novo por este classificador).
   /^ninho-verify\b/i,
   /^ninho-worker\b/i,
+  // Bridge MCP sob demanda: `list`/`describe` são somente leitura (risco
+  // `low`). `ninho-mcp call` NÃO entra — executa tool externa arbitrária
+  // (risco `medium` por padrão). Redirecionamento/encadeamento destrutivo
+  // continua derrubando para `high`/`medium` nas regras gerais.
+  /^ninho-mcp\s+(?:list|describe)\b/i,
 ];
 
 /** `env` solto imprime todo o ambiente; `printenv` idem. */

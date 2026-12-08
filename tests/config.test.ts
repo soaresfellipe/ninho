@@ -246,3 +246,98 @@ describe('ensureSessionDir', () => {
     expect(() => ensureSessionDir(workspace, '')).toThrow();
   });
 });
+
+// -- Fase 4: mcpServers / skillsEnabled / builtInSkillsDir --------------------
+
+describe('config — mcpServers e skills', () => {
+  test('defaults: mcpServers vazio, skillsEnabled true, sem builtInSkillsDir', () => {
+    const cfg = loadConfig({ cwd: makeTempRoot(), homeDir: makeTempRoot(), env: CLEAN_ENV });
+    expect(cfg.mcpServers).toEqual({});
+    expect(cfg.skillsEnabled).toBe(true);
+    expect(cfg.builtInSkillsDir).toBeUndefined();
+  });
+
+  test('parseConfigFile aceita mcpServers/skillsEnabled/builtInSkillsDir e ignora mapa inválido', () => {
+    const parsed = parseConfigFile({
+      mcpServers: {
+        echo: { transport: 'stdio', command: 'bun', args: ['run', 'srv.ts'], env: { TOKEN: 'x' } },
+        http: { transport: 'http', url: 'https://mcp.example/sse', headers: { Authorization: 'Bearer t' } },
+      },
+      skillsEnabled: false,
+      builtInSkillsDir: '/custom/skills',
+    });
+    expect(Object.keys(parsed.mcpServers ?? {}).sort()).toEqual(['echo', 'http']);
+    expect(parsed.skillsEnabled).toBe(false);
+    expect(parsed.builtInSkillsDir).toBe('/custom/skills');
+
+    const invalid = parseConfigFile({ mcpServers: { ruim: { transport: 'stdio' } } });
+    expect(invalid.mcpServers).toBeUndefined();
+  });
+
+  test('mesclagem por servidor: projeto sobrepõe só o servidor de mesmo nome', () => {
+    const home = makeTempRoot();
+    const cwd = makeTempRoot();
+    mkdirSync(join(home, '.ninho'));
+    mkdirSync(join(cwd, '.ninho'));
+    writeFileSync(
+      join(home, '.ninho', 'config.json'),
+      JSON.stringify({
+        mcpServers: {
+          shared: { transport: 'stdio', command: 'global-cmd' },
+          soGlobal: { transport: 'stdio', command: 'so-global' },
+        },
+      }),
+    );
+    writeFileSync(
+      join(cwd, '.ninho', 'config.json'),
+      JSON.stringify({
+        mcpServers: {
+          shared: { transport: 'stdio', command: 'projeto-cmd', args: ['--x'] },
+          soProjeto: { transport: 'http', url: 'http://127.0.0.1:9/mcp' },
+        },
+      }),
+    );
+    const cfg = loadConfig({ cwd, homeDir: home, env: CLEAN_ENV });
+    expect(Object.keys(cfg.mcpServers).sort()).toEqual(['shared', 'soGlobal', 'soProjeto']);
+    const shared = cfg.mcpServers['shared'];
+    expect(shared && 'command' in shared ? shared.command : undefined).toBe('projeto-cmd');
+  });
+
+  test('redactConfig redai env/headers secret-like dentro de mcpServers', () => {
+    const cfg = loadConfig({
+      cwd: makeTempRoot(),
+      homeDir: makeTempRoot(),
+      env: CLEAN_ENV,
+      overrides: {
+        mcpServers: {
+          stdio1: {
+            transport: 'stdio',
+            command: 'cmd',
+            env: { API_KEY: 'sk-um', GH_TOKEN: 'ghp-x', NORMAL: 'visível' },
+          },
+          http1: {
+            transport: 'http',
+            url: 'https://mcp.example/sse',
+            headers: { Authorization: 'Bearer secreto', Accept: 'application/json' },
+          },
+        },
+      },
+    });
+    const redacted = redactConfig(cfg);
+    const serialized = JSON.stringify(redacted);
+    expect(serialized).not.toContain('sk-um');
+    expect(serialized).not.toContain('ghp-x');
+    expect(serialized).not.toContain('Bearer secreto');
+    const stdio = redacted.mcpServers['stdio1'];
+    expect(stdio && 'env' in stdio && stdio.env ? stdio.env['API_KEY'] : undefined).toBe('[REDACTED]');
+    expect(stdio && 'env' in stdio && stdio.env ? stdio.env['GH_TOKEN'] : undefined).toBe('[REDACTED]');
+    expect(stdio && 'env' in stdio && stdio.env ? stdio.env['NORMAL'] : undefined).toBe('visível');
+    const http = redacted.mcpServers['http1'];
+    expect(
+      http && 'headers' in http && http.headers ? http.headers['Authorization'] : undefined,
+    ).toBe('[REDACTED]');
+    expect(http && 'headers' in http && http.headers ? http.headers['Accept'] : undefined).toBe(
+      'application/json',
+    );
+  });
+});

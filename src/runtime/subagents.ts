@@ -143,6 +143,8 @@ export async function runWorker(options: WorkerTaskOptions): Promise<WorkerResul
     sessionsDir: '.ninho/sessions',
     flexFallback: true,
     flexMaxRetries: 4,
+    mcpServers: {},
+    skillsEnabled: false,
   };
   const childConfig: NinhoConfig = {
     ...baseConfig,
