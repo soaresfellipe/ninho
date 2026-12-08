@@ -11,7 +11,6 @@
   <a href="#início-rápido"><img alt="Shells: Windows pwsh + POSIX bash" src="https://img.shields.io/badge/shells-Windows_pwsh_%2B_POSIX_bash-e96b3a?style=for-the-badge&labelColor=112822"></a>
   <a href="#arquitetura"><img alt="Protocolo: ACP v1" src="https://img.shields.io/badge/protocolo-ACP_v1-cfe86a?style=for-the-badge&labelColor=112822"></a>
   <a href="#superpoderes-ninho-"><img alt="MCP: zero-bloat" src="https://img.shields.io/badge/MCP-zero_bloat-bcd941?style=for-the-badge&labelColor=112822"></a>
-  <a href="#segurança-e-privacidade"><img alt="Soberania: LGPD --br-sp" src="https://img.shields.io/badge/LGPD---br--sp-e2ee75?style=for-the-badge&labelColor=112822"></a>
 </p>
 
 <p align="center">
@@ -46,7 +45,7 @@ O Ninho aplica essa lição aos modelos da Maritaca e vai além: como a resposta
 | Memória | compactação automática em limiar fixo | `transcript.json` editável pelo próprio modelo | compactação reversível (*ObservationPack* em disco) |
 | Verificação | raramente existe | opcional (`--verify`) | opcional (`--verify`) |
 
-Modelos fortes com raciocínio profundo (`S5`, `S5-br-sp` com `effort >= medium`) brilham com liberdade máxima; modelos compactos (`S5-nano`, `sabiazinho-4`) ganham precisão com estrutura. O perfil acompanha o modelo e o `effort` — e a Fase 5 (evals A/B) vai calibrar esses defaults com dados reais da Maritaca.
+Modelos fortes com raciocínio profundo (`S5` com `effort >= medium`) brilham com liberdade máxima; modelos compactos (`S5-nano`, `sabiazinho-4`) ganham precisão com estrutura. O perfil acompanha o modelo e o `effort` — e a Fase 5 (evals A/B) vai calibrar esses defaults com dados reais da Maritaca.
 
 ### Pensado para a Maritaca e para o Brasil
 
@@ -177,7 +176,7 @@ Preços oficiais da Maritaca em **BRL por 1M de tokens**, embutidos em `src/prov
 | `sabia-4` | 128K | — | R$ 5,00 | R$ 20,00 | R$ 1,25 (75%) | R$ 2,50 / R$ 10,00 | R$ 3,50 / R$ 14,00 |
 | `sabiazinho-4` | 128K | — | R$ 1,00 | R$ 4,00 | R$ 0,25 (75%) | R$ 0,50 / R$ 2,00 | R$ 0,70 / R$ 2,80 |
 
-> O sufixo `-br-sp` (ex.: `S5-br-sp`) aplica **+30%** sobre o modelo base com inferência 100% em São Paulo. Custos de ferramentas server-side (web search R$ 0,0165/busca + R$ 0,066/página, imagem R$ 0,25, Data Ocean R$ 0,10/GB, OCR R$ 0,020–0,025/página) entram no medidor automaticamente.
+> **Residência de dados (`--br-sp`):** o sufixo `-br-sp` não cria um novo modelo — é um modificador de residência sobre qualquer modelo da tabela (ex.: `S5` → `S5-br-sp`): a inferência passa a rodar 100% em São Paulo (data center EVEO) com `+30%` nas taxas de token, `store: false` travado e trilha de auditoria local `audit-br-sp.jsonl`. Custos de ferramentas server-side (web search R$ 0,0165/busca + R$ 0,066/página, imagem R$ 0,25, Data Ocean R$ 0,10/GB, OCR R$ 0,020–0,025/página) entram no medidor automaticamente.
 
 ## Comandos interativos
 
@@ -205,13 +204,13 @@ ninho acp                    servidor ACP v1 sobre stdio JSON-RPC
 
 | Flag | Valores | Padrão |
 |---|---|---|
-| `--model` | `S5`, `S5-nano`, `sabia-4-thinking`, `sabia-4`, `sabiazinho-4` (e variantes `-br-sp`) | `S5` |
+| `--model` | `S5`, `S5-nano`, `sabia-4-thinking`, `sabia-4`, `sabiazinho-4` | `S5` |
 | `--effort` | `none` · `minimal` · `low` · `medium` · `high` · `xhigh` · `max` | `xhigh` |
 | `--context` | `all_turns` · `current_turn` | `all_turns` |
 | `--profile` | `auto` · `freehand` · `guided` | `auto` |
 | `--trust` | `ask` · `full` | `ask` |
 | `--verify` | roda o Verifier independente no fim de cada turno | desligado |
-| `--br-sp` | variante `-br-sp` (+30%, auditoria `audit-br-sp.jsonl`) | desligado |
+| `--br-sp` | modificador de residência: inferência 100% em SP (`+30%`, `store: false`, auditoria) | desligado |
 | `--flex` | `service_tier: flex` (-50%, com backoff exponencial + jitter) | desligado |
 | `--no-flex-fallback` | desativa a queda para o tier standard em `429` do Flex | fallback ativo |
 | `--session` | id da sessão (retoma com o mesmo id) | novo id |

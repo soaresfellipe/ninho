@@ -21,21 +21,23 @@
   <circle cx="1030" cy="90" r="4" fill="#bcd941" opacity="0.8"/>
   <circle cx="1120" cy="140" r="5" fill="#5fbf6e" opacity="0.8"/>
 
-  <!-- grupo do ninho: cesto trançado -->
-  <g fill="none" stroke-linecap="round">
-    <path d="M118,240 Q212,300 306,240" stroke="#2c7a43" stroke-width="11"/>
-    <path d="M136,254 Q212,306 288,254" stroke="#3a9d52" stroke-width="8"/>
-    <path d="M158,266 Q212,304 266,266" stroke="#bcd941" stroke-width="5"/>
-  </g>
-
-  <!-- grupo da maritaca: corpo, asa, cauda, cabeça, olho, bico -->
-  <g transform="translate(0,12)">
-    <path d="M166,182 Q118,244 96,288 L134,282 Q168,232 190,200 Z" fill="#264137"/>
-    <ellipse cx="207" cy="178" rx="58" ry="42" fill="#3a9d52"/>
-    <ellipse cx="196" cy="180" rx="33" ry="19" fill="#2c7a43" transform="rotate(-24 196 180)"/>
-    <circle cx="253" cy="130" r="34" fill="#5fbf6e"/>
-    <circle cx="263" cy="122" r="5" fill="#1a3c34"/>
-    <path d="M281,122 L305,132 L283,146 Z" fill="#e96b3a"/>
+  <!-- emblema: ninho trançado com três ovos -->
+  <g>
+    <!-- cesto: parede de trás -->
+    <path d="M106,208 Q212,262 318,208 Q212,294 106,208 Z" fill="#b6dcbf"/>
+    <!-- ovos -->
+    <ellipse cx="170" cy="224" rx="20" ry="26" fill="#cfe86a" transform="rotate(-9 170 224)"/>
+    <ellipse cx="213" cy="216" rx="22" ry="29" fill="#3a9d52"/>
+    <ellipse cx="256" cy="224" rx="20" ry="26" fill="#bcd941" transform="rotate(9 256 224)"/>
+    <!-- cesto: arcos trançados na frente, com bordas altas -->
+    <g fill="none" stroke-linecap="round">
+      <path d="M106,206 Q212,258 318,206" stroke="#2c7a43" stroke-width="10"/>
+      <path d="M122,230 Q212,276 302,230" stroke="#3a9d52" stroke-width="7"/>
+      <path d="M144,250 Q212,290 280,250" stroke="#bcd941" stroke-width="5"/>
+      <!-- gravetos nas bordas -->
+      <path d="M106,206 q-24,-2 -36,-12" stroke="#264137" stroke-width="6"/>
+      <path d="M318,206 q24,-4 36,-14" stroke="#2c7a43" stroke-width="6"/>
+    </g>
   </g>
 
   <!-- marca -->
@@ -50,11 +52,11 @@
     <rect x="561" y="242" width="142" height="34" rx="17" fill="#e3f1e7" stroke="#3a9d52"/>
     <text x="632" y="264" text-anchor="middle" fill="#1a3c34">R$ por turno</text>
 
-    <rect x="717" y="242" width="150" height="34" rx="17" fill="#e3f1e7" stroke="#3a9d52"/>
-    <text x="792" y="264" text-anchor="middle" fill="#1a3c34">--br-sp · LGPD</text>
+    <rect x="717" y="242" width="176" height="34" rx="17" fill="#e3f1e7" stroke="#3a9d52"/>
+    <text x="805" y="264" text-anchor="middle" fill="#1a3c34">Adaptive Freehand</text>
 
-    <rect x="881" y="242" width="168" height="34" rx="17" fill="#e3f1e7" stroke="#3a9d52"/>
-    <text x="965" y="264" text-anchor="middle" fill="#1a3c34">MCP zero-bloat</text>
+    <rect x="907" y="242" width="160" height="34" rx="17" fill="#e3f1e7" stroke="#3a9d52"/>
+    <text x="987" y="264" text-anchor="middle" fill="#1a3c34">MCP zero-bloat</text>
   </g>
 
   <!-- faixa inferior verde-ouro-laranja -->
