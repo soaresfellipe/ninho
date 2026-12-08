@@ -65,7 +65,7 @@ Flags:
   --effort <nível>      esforço de raciocínio (none|minimal|low|medium|high|xhigh|max)
   --context <modo>      raciocínio no contexto (all_turns|current_turn)
   --trust <modo>        ask (padrão: confirma risco alto) | full
-  --profile <modo>      auto (padrão: guided p/ S5-nano, freehand p/ S5) |
+  --profile <modo>      auto (padrão: guided p/ S5 e S5-nano, freehand p/ sabia-4-thinking) |
                         freehand | guided
   --verify               roda o Verifier independente no fim de cada turno
   --br-sp               usa a variante -br-sp (+30%, inferência no Brasil,

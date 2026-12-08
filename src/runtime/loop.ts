@@ -1056,7 +1056,7 @@ export class AgentSession {
         ? {
             instructions: buildGuidedInstructions({
               platform,
-              enableNativeTools: this.bridge !== undefined,
+              enableNativeTools: this.nativeTools !== undefined,
             }),
             tools: guidedTools(),
           }

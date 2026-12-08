@@ -384,7 +384,7 @@ describe('Fase 3 — AgentSession guided (auto) + compactação + hooks', () => 
     const cwd = tempDir();
     const defaulted = loadConfig({ cwd, homeDir: home, env: {} });
     expect(defaulted.autoProfile).toBe(true);
-    expect(defaulted.profile).toBe('freehand');
+    expect(defaulted.profile).toBe('guided');
 
     const explicit = loadConfig({ cwd, homeDir: home, env: {}, overrides: { profile: 'guided' } });
     expect(explicit.profile).toBe('guided');

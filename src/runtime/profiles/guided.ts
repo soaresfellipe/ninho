@@ -26,6 +26,8 @@ import { FREEHAND_SHELL_TOOL } from './freehand.ts';
 // ---------------------------------------------------------------------------
 
 const GUIDED_MODELS: ReadonlySet<string> = new Set([
+  'S5',
+  'S5-br-sp',
   'S5-nano',
   'S5-nano-br-sp',
   'sabiazinho-4',
@@ -38,22 +40,25 @@ const LOW_EFFORT: ReadonlySet<ReasoningEffort> = new Set(['none', 'minimal', 'lo
 
 /**
  * Recomenda o perfil para um modelo/nível de esforço:
- * - `guided` para modelos compactos/intermediários (`S5-nano`, `sabiazinho-4`,
- *   `sabia-4`) OU quando `reasoningEffort` é `none|minimal|low`;
- * - `freehand` para `S5`/`S5-br-sp`/`sabia-4-thinking` com `effort >= medium`.
- * Modelo desconhecido sem esforço baixo cai em `freehand` (padrão).
+ * - `guided` para `S5`, `S5-nano`, `sabiazinho-4`, `sabia-4` (e variantes
+ *   `-br-sp`) OU quando `reasoningEffort` é `none|minimal|low`;
+ * - `freehand` para `sabia-4-thinking` (e modelos futuros ainda não
+ *   calibrados) com `effort >= medium`, ou sempre que o usuário passar
+ *   `--profile freehand` explicitamente (`autoProfile: false`).
  *
- * Calibração empírica (Fase 5, run `eval-20261208-114947-4uqk` em
- * `.ninho/evals/`, matriz 4 braços × 15 tarefas = 60 execuções reais na
- * Maritaca, `effort: medium`, tier standard, R$ 1,29 no total):
- * - `S5` → `freehand` CONFIRMADO: score 100,0% vs 93,3% (guided), +6,7 pp;
- *   custo médio R$ 0,047 vs R$ 0,032 (freehand 1,46× mais caro — o ganho de
- *   score justifica). Aprovação 100% vs 93,3%.
- * - `S5-nano` → `guided` CONFIRMADO: score 30,7% vs 16,7% (freehand),
- *   +14,0 pp; aprovação 26,7% vs 6,7% (+20,0 pp); cache hit 89,4% vs 68,7%.
- * O *Crutch-to-Cage Reversal* (PLAN.md §3.1) foi confirmado nas duas famílias;
- * os defaults permanecem os previstos pelo paper. Reexecutar `ninho eval`
- * quando novos modelos Sabiá forem lançados (*rippable harness*).
+ * Calibração empírica (pós-otimização de KV-cache, run
+ * `eval-20261208-142311-pcxf`, matriz 4 braços × 15 tarefas = 60 execuções
+ * reais na Maritaca, `effort: medium`, tier standard, `store: false`):
+ * - `S5` → `guided` (recalibrado pelo princípio *rippable harness*): empatou
+ *   em **100,0% de score e 100,0% de aprovação (15/15)** com `freehand`
+ *   (superando o baseline da Fase 5 de 93,3%), com maior cache hit ponderado
+ *   (**92,19%** vs 90,66%, mediana **98,65%** vs 95,13%, 10/15 tarefas ≥ 96%
+ *   vs 7/15) e custo offline equivalente (R$ 0,1667 vs R$ 0,1657 nas 13
+ *   tarefas offline). `--profile freehand` segue 100% suportado.
+ * - `S5-nano` → `guided` CONFIRMADO: score **41,3%** vs 21,3% (freehand,
+ *   +20,0 pp), aprovação **33,3%** vs 13,3% (+20,0 pp) e cache hit ponderado
+ *   de **99,95%** vs 99,05% (15/15 tarefas ≥ 96%).
+ * Reexecutar `ninho eval` quando novos modelos Sabiá forem lançados.
  */
 export function recommendProfileForModel(model: string, reasoningEffort?: ReasoningEffort | undefined): HarnessProfile {
   if (reasoningEffort !== undefined && LOW_EFFORT.has(reasoningEffort)) return 'guided';

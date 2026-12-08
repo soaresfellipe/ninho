@@ -36,10 +36,11 @@ export interface NinhoConfig {
   trust: TrustMode;
   profile: HarnessProfile;
   /**
-   * Seleção automática de perfil (`guided` para S5-nano/sabiazinho-4/sabia-4
-   * ou effort `none|minimal|low`; `freehand` para o resto). `true` quando o
-   * usuário NÃO especificou `--profile` explicitamente; `false` quando
-   * `--profile freehand|guided` foi dado (o valor explícito prevalece).
+   * Seleção automática de perfil (`guided` para S5/S5-nano/sabiazinho-4/sabia-4
+   * ou effort `none|minimal|low`; `freehand` para `sabia-4-thinking` e modelos
+   * futuros não calibrados). `true` quando o usuário NÃO especificou `--profile`
+   * explicitamente; `false` quando `--profile freehand|guided` foi dado (o
+   * valor explícito prevalece).
    */
   autoProfile: boolean;
   /** Hooks determinísticos declarativos (`.ninho/config.json`). */
@@ -77,7 +78,7 @@ export const DEFAULT_CONFIG: NinhoConfig = {
   reasoningSummary: 'auto',
   reasoningContext: 'all_turns',
   trust: 'ask',
-  profile: 'freehand',
+  profile: 'guided',
   autoProfile: true,
   hooks: [],
   verifyOnStop: false,

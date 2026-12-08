@@ -459,7 +459,7 @@ describe('AgentSession — invariantes de KV-cache (P0/P1)', () => {
     expect(String(p1['instructions'])).not.toContain(s1.session.workspaceDir.replaceAll('\\', '/'));
     expect(String(p1['instructions'])).not.toContain(s1.session.sessionDir.replaceAll('\\', '/'));
     expect(p1['prompt_cache_key']).toBe(p2['prompt_cache_key']);
-    expect(String(p1['prompt_cache_key'])).toMatch(/^ninho:S5:freehand:[0-9a-f]{16}$/);
+    expect(String(p1['prompt_cache_key'])).toMatch(/^ninho:S5:guided:[0-9a-f]{16}$/);
 
     // Contexto da sessão aparece SOMENTE em input[0] e NÃO é reescrito no turno 2.
     const turn2Input = s1.captured[1]!.params.input as Array<{

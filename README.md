@@ -38,14 +38,14 @@ O paper do [Microsoft Freehand](https://github.com/microsoft/FreeHand) (`arXiv:2
 
 O Ninho aplica essa lição aos modelos da Maritaca e vai além: como a resposta certa **depende do modelo**, ele implementa **dois perfis intercambiáveis sobre o mesmo runtime**, com escolha automática:
 
-| Decisão | Harness típico | `freehand` (padrão p/ `S5`) | `guided` (padrão p/ `S5-nano`) |
+| Decisão | Harness típico | `guided` (padrão p/ `S5` e `S5-nano`) | `freehand` (`--profile freehand` / `sabia-4-thinking`) |
 |---|---|---|---|
-| Estratégia | regras e lembretes em prompt longo | prompt descritivo de ~250 palavras, sem regras | objetivo da tarefa + tools enxutas com `strict: true` |
-| Execução | dezenas de tools pré-desenhadas | 1 primitiva: `shell(command, timeout_s?)` | `read_file`, `edit_file`, `search_files`, `shell` |
-| Memória | compactação automática em limiar fixo | `transcript.json` editável pelo próprio modelo | compactação reversível (*ObservationPack* em disco) |
+| Estratégia | regras e lembretes em prompt longo | objetivo da tarefa + 4 tools enxutas com `strict: true` | prompt descritivo conciso, sem regras prescritivas |
+| Execução | dezenas de tools pré-desenhadas | `read_file`, `edit_file`, `search_files`, `shell` | 1 primitiva: `shell(command, timeout_s)` |
+| Memória | compactação automática em limiar fixo | compactação em lote por orçamento (*ObservationPack* reversível) | `transcript.json` editável pelo próprio modelo |
 | Verificação | raramente existe | opcional (`--verify`) | opcional (`--verify`) |
 
-Modelos fortes com raciocínio profundo (`S5` com `effort >= medium`) brilham com liberdade máxima; modelos compactos (`S5-nano`, `sabiazinho-4`) ganham precisão com estrutura. O perfil acompanha o modelo e o `effort` — e os defaults foram **calibrados empiricamente** na Fase 5 (60 execuções reais na Maritaca; veja a [seção de calibração](#calibração-empírica-ab-maritaca-ai)).
+O perfil acompanha o modelo e o `effort`, seguindo o princípio de **rippable harness**: os defaults são **calibrados empiricamente** em 60 execuções reais na Maritaca (veja [Calibração empírica A/B](#calibração-empírica-ab-maritaca-ai)). Após a otimização de KV-cache, `guided` alcançou 100% de score no `S5` com maior cache hit mediano (`98,65%` vs `95,13%`) e passou a ser o padrão de `S5` e `S5-nano`; `--profile freehand` segue 100% suportado.
 
 ### Pensado para a Maritaca e para o Brasil
 
@@ -258,24 +258,22 @@ tests/              # bun test (100% offline, mocks determinísticos)
 - [x] **Fase 2 — Superpoderes nativos, soberania e economia:** ponte IPC, `ninho-search`/`ninho-data-ocean`/`ninho-ocr`/`ninho-image`, OCR com cache SHA-256, `--br-sp` e `--flex`.
 - [x] **Fase 3 — Adaptive Freehand, hooks e subagentes:** perfil `guided` com *ObservationPack*, hooks determinísticos, worker e verifier.
 - [x] **Fase 4 — Protocolos modernos:** `AGENTS.md` + `SKILL.md` (3 skills), `ninho-mcp` sem bloat de prefixo, servidor ACP v1.
-- [x] **Fase 5 — Eval harness A/B e calibração empírica:** runner A/B + `ninho eval`, 3 suítes (coding, documentos PT-BR, pesquisa Brasil), exportação JSONL para a Batch API e matriz real de 60 execuções na Maritaca confirmando os defaults (`S5` → `freehand`, `S5-nano` → `guided`).
+- [x] **Fase 5 — Eval harness A/B e calibração empírica:** runner A/B + `ninho eval`, 3 suítes (coding, documentos PT-BR, pesquisa Brasil), exportação JSONL para a Batch API e recalibração real de 60 execuções pós-otimização de KV-cache (`S5` e `S5-nano` → `guided` por padrão; `--profile freehand` preservado).
 
 ## Calibração empírica A/B (Maritaca AI)
 
-A Fase 5 substituiu a previsão do paper por dados reais: a matriz completa **4 braços × 15 tarefas = 60 execuções ao vivo** na API Maritaca (`effort: medium`, tier standard, workspaces temporários isolados, correção determinística 100% offline), custo total **R$ 1,29** e 60,3 min de execução (run `eval-20261208-114947-4uqk`, relatórios reproduzíveis em `.ninho/evals/<runId>/`).
+A matriz completa **4 braços × 15 tarefas = 60 execuções ao vivo** na API Maritaca (`effort: medium`, tier standard, `store: false`, workspaces temporários isolados, correção determinística 100% offline) foi executada após as otimizações de KV-cache (run `eval-20261208-142311-pcxf`, comparada ao baseline da Fase 5 `eval-20261208-114947-4uqk`):
 
-| Braço | Score médio | Aprovação | Custo médio R$/tarefa | Cache hit | Turnos médios | Tempo médio |
+| Braço | Score médio | Aprovação | Cache hit (pond.) | Mediana hit (≥ 96%) | Custo 13 offline (Base → Atual) | Turnos médios |
 |---|---:|---:|---:|---:|---:|---:|
-| `S5 · freehand` | **100,0%** | **100,0%** | R$ 0,047 | 55,4% | 7,9 | 1,7m |
-| `S5 · guided` | 93,3% | 93,3% | R$ 0,032 | 61,3% | 6,8 | 47,4s |
-| `S5-nano · freehand` | 16,7% | 6,7% | R$ 0,003 | 68,7% | 8,3 | 45,8s |
-| `S5-nano · guided` | **30,7%** | **26,7%** | R$ 0,004 | **89,4%** | 8,2 | 47,4s |
+| `S5 · guided` | **100,0%** (+6,7 pp) | **100,0%** | **92,2%** (base 64,6%) | **98,7%** (10/15) | R$ 0,218 → **R$ 0,167 (-23,6%)** | 5,6 |
+| `S5 · freehand` | **100,0%** | **100,0%** | 90,7% (base 59,0%) | 95,1% (7/15) | R$ 0,336 → **R$ 0,166 (-50,7%)** | 5,6 |
+| `S5-nano · guided` | **41,3%** (+10,6 pp) | **33,3%** | **99,95%** (base 84,9%) | **100,0%** (15/15) | R$ 0,052 → R$ 0,080 | 8,1 |
+| `S5-nano · freehand` | 21,3% (+4,6 pp) | 13,3% | 99,1% (base 70,4%) | 100,0% (14/15) | R$ 0,036 → R$ 0,064 | 8,3 |
 
-**Veredito empírico — *Crutch-to-Cage Reversal* confirmado nas duas famílias:**
-- **`S5` → `freehand`** vence por score (+6,7 pp) e aprovação (+6,7 pp); o guided é 1,46× mais barato (R$ 0,032 vs R$ 0,047), mas perde tarefa real (a verificação Selic/IPCA com fonte oficial só passou no freehand). Score justifica o custo.
-- **`S5-nano` → `guided`** vence por score (+14,0 pp), aprovação (+20,0 pp) e quase dobra o cache hit (89,4% vs 68,7% — as tools `strict: true` de leitura/edição economizam reler arquivos via shell).
-
-Por suíte: no `coding`, `S5` empata em 100% nos dois perfis; nos `docs-br`, `S5-nano` guided salta de 20% para 60% de score; na pesquisa Brasil, `S5` freehand fez 100% vs 80% do guided. Os defaults documentados em `recommendProfileForModel` (`src/runtime/profiles/guided.ts`) foram **confirmados, não alterados**.
+**Veredito empírico (*rippable harness*):**
+- **`S5` → `guided` (novo padrão em `recommendProfileForModel`):** com prefixo 100% estático, compactação por orçamento e `parallel_tool_calls`, `S5 · guided` empatou em **100,0% de score e 15/15 aprovações** com `freehand` (antes era 93,3% vs 100%), reduziu os tokens não-cacheados em **-84,6%** e superou `freehand` em cache hit ponderado (`92,2%` vs `90,7%`) e mediano (`98,7%` vs `95,1%`). Quem prefere liberdade máxima via shell único continua usando `--profile freehand` (também 100% de score e -50,7% no custo offline).
+- **`S5-nano` → `guided` (confirmado):** vence `freehand` em +20,0 pp de score (`41,3%` vs `21,3%`) e +20,0 pp de aprovação (`33,3%` vs `13,3%`), atingindo **99,95%** de cache hit ponderado (15/15 tarefas ≥ 96%).
 
 Reproduza e recalibre quando novos modelos Sabiá forem lançados (*rippable harness*):
 

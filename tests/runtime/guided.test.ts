@@ -19,12 +19,12 @@ import { FREEHAND_SHELL_TOOL } from '../../src/runtime/profiles/freehand.ts';
 import type { ReasoningEffort } from '../../src/types.ts';
 
 describe('recommendProfileForModel', () => {
-  const guidedModels = ['S5-nano', 'S5-nano-br-sp', 'sabiazinho-4', 'sabiazinho-4-br-sp', 'sabia-4', 'sabia-4-br-sp'];
-  const freehandModels = ['S5', 'S5-br-sp', 'sabia-4-thinking', 'sabia-4-thinking-br-sp'];
+  const guidedModels = ['S5', 'S5-br-sp', 'S5-nano', 'S5-nano-br-sp', 'sabiazinho-4', 'sabiazinho-4-br-sp', 'sabia-4', 'sabia-4-br-sp'];
+  const freehandModels = ['sabia-4-thinking', 'sabia-4-thinking-br-sp'];
   const lowEfforts: ReasoningEffort[] = ['none', 'minimal', 'low'];
   const highEfforts: ReasoningEffort[] = ['medium', 'high', 'xhigh', 'max'];
 
-  test('modelos compactos/intermediários → guided (com ou sem esforço)', () => {
+  test('S5 e modelos compactos/intermediários → guided (com ou sem esforço)', () => {
     for (const model of guidedModels) {
       expect(recommendProfileForModel(model)).toBe('guided');
       for (const effort of [...lowEfforts, ...highEfforts]) {
@@ -33,7 +33,7 @@ describe('recommendProfileForModel', () => {
     }
   });
 
-  test('modelos fortes com effort >= medium → freehand', () => {
+  test('sabia-4-thinking com effort >= medium → freehand', () => {
     for (const model of freehandModels) {
       expect(recommendProfileForModel(model)).toBe('freehand');
       for (const effort of highEfforts) {
@@ -57,20 +57,23 @@ describe('recommendProfileForModel', () => {
 });
 
 describe('resolveEffectiveProfile', () => {
-  test('requestedProfile explícito é respeitado sem autoProfile', () => {
+  test('requestedProfile explícito é respeitado sem autoProfile (incl. --profile freehand no S5)', () => {
+    expect(resolveEffectiveProfile({ requestedProfile: 'freehand', model: 'S5', reasoningEffort: 'medium' })).toBe('freehand');
     expect(resolveEffectiveProfile({ requestedProfile: 'freehand', model: 'S5-nano' })).toBe('freehand');
-    expect(resolveEffectiveProfile({ requestedProfile: 'guided', model: 'S5', reasoningEffort: 'xhigh' })).toBe('guided');
+    expect(resolveEffectiveProfile({ requestedProfile: 'guided', model: 'sabia-4-thinking', reasoningEffort: 'xhigh' })).toBe('guided');
   });
 
   test('autoProfile ativo ignora o pedido e usa a recomendação', () => {
     expect(resolveEffectiveProfile({ requestedProfile: 'freehand', model: 'S5-nano', autoProfile: true })).toBe('guided');
-    expect(resolveEffectiveProfile({ requestedProfile: 'guided', model: 'S5', reasoningEffort: 'high', autoProfile: true })).toBe('freehand');
+    expect(resolveEffectiveProfile({ requestedProfile: 'freehand', model: 'S5', reasoningEffort: 'high', autoProfile: true })).toBe('guided');
+    expect(resolveEffectiveProfile({ requestedProfile: 'guided', model: 'sabia-4-thinking', reasoningEffort: 'high', autoProfile: true })).toBe('freehand');
   });
 
   test("'auto' ou ausente cai na recomendação por modelo/esforço", () => {
     expect(resolveEffectiveProfile({ requestedProfile: 'auto', model: 'sabiazinho-4' })).toBe('guided');
     expect(resolveEffectiveProfile({ model: 'S5', reasoningEffort: 'low' })).toBe('guided');
-    expect(resolveEffectiveProfile({ model: 'S5', reasoningEffort: 'medium' })).toBe('freehand');
+    expect(resolveEffectiveProfile({ model: 'S5', reasoningEffort: 'medium' })).toBe('guided');
+    expect(resolveEffectiveProfile({ model: 'sabia-4-thinking', reasoningEffort: 'medium' })).toBe('freehand');
   });
 });
 
