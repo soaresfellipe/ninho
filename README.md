@@ -45,7 +45,7 @@ O Ninho aplica essa lição aos modelos da Maritaca e vai além: como a resposta
 | Memória | compactação automática em limiar fixo | `transcript.json` editável pelo próprio modelo | compactação reversível (*ObservationPack* em disco) |
 | Verificação | raramente existe | opcional (`--verify`) | opcional (`--verify`) |
 
-Modelos fortes com raciocínio profundo (`S5` com `effort >= medium`) brilham com liberdade máxima; modelos compactos (`S5-nano`, `sabiazinho-4`) ganham precisão com estrutura. O perfil acompanha o modelo e o `effort` — e a Fase 5 (evals A/B) vai calibrar esses defaults com dados reais da Maritaca.
+Modelos fortes com raciocínio profundo (`S5` com `effort >= medium`) brilham com liberdade máxima; modelos compactos (`S5-nano`, `sabiazinho-4`) ganham precisão com estrutura. O perfil acompanha o modelo e o `effort` — e os defaults foram **calibrados empiricamente** na Fase 5 (60 execuções reais na Maritaca; veja a [seção de calibração](#calibração-empírica-ab-maritaca-ai)).
 
 ### Pensado para a Maritaca e para o Brasil
 
@@ -258,7 +258,35 @@ tests/              # bun test (100% offline, mocks determinísticos)
 - [x] **Fase 2 — Superpoderes nativos, soberania e economia:** ponte IPC, `ninho-search`/`ninho-data-ocean`/`ninho-ocr`/`ninho-image`, OCR com cache SHA-256, `--br-sp` e `--flex`.
 - [x] **Fase 3 — Adaptive Freehand, hooks e subagentes:** perfil `guided` com *ObservationPack*, hooks determinísticos, worker e verifier.
 - [x] **Fase 4 — Protocolos modernos:** `AGENTS.md` + `SKILL.md` (3 skills), `ninho-mcp` sem bloat de prefixo, servidor ACP v1.
-- [ ] **Fase 5 — Eval harness A/B (próximo marco):** runner A/B `freehand` vs `guided` × `S5` vs `S5-nano`, suítes de coding, documentos PT-BR e pesquisa Brasil, relatório comparativo com score, R$/tarefa, cache e tempo.
+- [x] **Fase 5 — Eval harness A/B e calibração empírica:** runner A/B + `ninho eval`, 3 suítes (coding, documentos PT-BR, pesquisa Brasil), exportação JSONL para a Batch API e matriz real de 60 execuções na Maritaca confirmando os defaults (`S5` → `freehand`, `S5-nano` → `guided`).
+
+## Calibração empírica A/B (Maritaca AI)
+
+A Fase 5 substituiu a previsão do paper por dados reais: a matriz completa **4 braços × 15 tarefas = 60 execuções ao vivo** na API Maritaca (`effort: medium`, tier standard, workspaces temporários isolados, correção determinística 100% offline), custo total **R$ 1,29** e 60,3 min de execução (run `eval-20261208-114947-4uqk`, relatórios reproduzíveis em `.ninho/evals/<runId>/`).
+
+| Braço | Score médio | Aprovação | Custo médio R$/tarefa | Cache hit | Turnos médios | Tempo médio |
+|---|---:|---:|---:|---:|---:|---:|
+| `S5 · freehand` | **100,0%** | **100,0%** | R$ 0,047 | 55,4% | 7,9 | 1,7m |
+| `S5 · guided` | 93,3% | 93,3% | R$ 0,032 | 61,3% | 6,8 | 47,4s |
+| `S5-nano · freehand` | 16,7% | 6,7% | R$ 0,003 | 68,7% | 8,3 | 45,8s |
+| `S5-nano · guided` | **30,7%** | **26,7%** | R$ 0,004 | **89,4%** | 8,2 | 47,4s |
+
+**Veredito empírico — *Crutch-to-Cage Reversal* confirmado nas duas famílias:**
+- **`S5` → `freehand`** vence por score (+6,7 pp) e aprovação (+6,7 pp); o guided é 1,46× mais barato (R$ 0,032 vs R$ 0,047), mas perde tarefa real (a verificação Selic/IPCA com fonte oficial só passou no freehand). Score justifica o custo.
+- **`S5-nano` → `guided`** vence por score (+14,0 pp), aprovação (+20,0 pp) e quase dobra o cache hit (89,4% vs 68,7% — as tools `strict: true` de leitura/edição economizam reler arquivos via shell).
+
+Por suíte: no `coding`, `S5` empata em 100% nos dois perfis; nos `docs-br`, `S5-nano` guided salta de 20% para 60% de score; na pesquisa Brasil, `S5` freehand fez 100% vs 80% do guided. Os defaults documentados em `recommendProfileForModel` (`src/runtime/profiles/guided.ts`) foram **confirmados, não alterados**.
+
+Reproduza e recalibre quando novos modelos Sabiá forem lançados (*rippable harness*):
+
+```bash
+bun run start eval --suite all --effort medium --concurrency 4   # matriz completa (60 células)
+bun run start eval --suite coding --arms s5-freehand,s5-guided   # recorte por suíte/braços
+bun run start eval --offline-only --dry-run                      # enumera as células sem executar
+bun run start eval --suite all --export-batch lote.jsonl         # JSONL para a Batch API (-50%)
+```
+
+Os relatórios ficam em `.ninho/evals/<runId>/report.json` + `report.md` (score, aprovação, custo em R$, cache hit, turnos, tempo — totais e por suíte, com recomendações de default derivadas dos dados).
 
 ## Segurança e privacidade
 

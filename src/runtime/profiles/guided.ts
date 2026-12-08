@@ -42,6 +42,18 @@ const LOW_EFFORT: ReadonlySet<ReasoningEffort> = new Set(['none', 'minimal', 'lo
  *   `sabia-4`) OU quando `reasoningEffort` é `none|minimal|low`;
  * - `freehand` para `S5`/`S5-br-sp`/`sabia-4-thinking` com `effort >= medium`.
  * Modelo desconhecido sem esforço baixo cai em `freehand` (padrão).
+ *
+ * Calibração empírica (Fase 5, run `eval-20261208-114947-4uqk` em
+ * `.ninho/evals/`, matriz 4 braços × 15 tarefas = 60 execuções reais na
+ * Maritaca, `effort: medium`, tier standard, R$ 1,29 no total):
+ * - `S5` → `freehand` CONFIRMADO: score 100,0% vs 93,3% (guided), +6,7 pp;
+ *   custo médio R$ 0,047 vs R$ 0,032 (freehand 1,46× mais caro — o ganho de
+ *   score justifica). Aprovação 100% vs 93,3%.
+ * - `S5-nano` → `guided` CONFIRMADO: score 30,7% vs 16,7% (freehand),
+ *   +14,0 pp; aprovação 26,7% vs 6,7% (+20,0 pp); cache hit 89,4% vs 68,7%.
+ * O *Crutch-to-Cage Reversal* (PLAN.md §3.1) foi confirmado nas duas famílias;
+ * os defaults permanecem os previstos pelo paper. Reexecutar `ninho eval`
+ * quando novos modelos Sabiá forem lançados (*rippable harness*).
  */
 export function recommendProfileForModel(model: string, reasoningEffort?: ReasoningEffort | undefined): HarnessProfile {
   if (reasoningEffort !== undefined && LOW_EFFORT.has(reasoningEffort)) return 'guided';

@@ -30,12 +30,22 @@ import { createLocalHand } from '../hands/index.ts';
 import { AgentSession, DEFAULT_MAX_STEPS } from '../runtime/loop.ts';
 import { discoverSkills } from '../extensions/skills.ts';
 import { runAcpStdioServer } from './acp.ts';
+import {
+  DEFAULT_CALIBRATION_ARMS,
+  exportEvalBatchJsonl,
+  resolveEvalArms,
+  runEvalMatrix,
+} from '../evals/runner.ts';
+import { getEvalTasks } from '../evals/suites/index.ts';
+import type { EvalSuiteName } from '../evals/suites/types.ts';
+import { formatBrl } from '../session/meter.ts';
 import type {
   ApprovalPromptFn,
   Hand,
   ReasoningContext,
   ReasoningEffort,
   ReasoningSummaryPart,
+  ServiceTier,
   TrustMode,
 } from '../types.ts';
 
@@ -44,6 +54,8 @@ export const CLI_HELP = `ninho — agent harness Maritaca AI (Freehand)
 Uso:
   ninho                        REPL interativo (streaming de raciocínio + texto)
   ninho run "<prompt>"         executa uma tarefa até o fim (headless) e sai
+  ninho eval                   matriz A/B de avaliação (S5/S5-nano × freehand/guided)
+                               e exportação JSONL para a Batch API
   ninho acp                    servidor ACP v1 sobre stdio JSON-RPC (IDEs;
                                imprime APENAS linhas JSON-RPC no stdout)
   ninho doctor                 diagnostica o ambiente (bun, shell, config, chave)
@@ -65,6 +77,25 @@ Flags:
   --max-steps <n>       limite de passos por turno (padrão: ${DEFAULT_MAX_STEPS})
   --json                (run) saída final em JSON
 
+Flags do eval (ninho eval):
+  --suite <nome>        coding | docs-br | brasil | all (padrão: all)
+  --tasks <ids>         lista de ids de tarefa separados por vírgula (ex.: coding-01,docs-02)
+  --arms <ids>          braços da matriz separados por vírgula (padrão: todos:
+                        s5-freehand,s5-guided,s5-nano-freehand,s5-nano-guided)
+  --offline-only        executa só as tarefas 100% offline (exclui requiresLiveNetwork)
+  --effort <nível>      esforço aplicado a TODOS os braços (padrão: medium)
+  --flex                tier flex (-50%) em todos os braços (pode enfileirar/429)
+  --br-sp               variante -br-sp em todos os braços (+30%)
+  --concurrency <n>     células em paralelo (padrão: 4)
+  --max-steps <n>       limite de passos por turno (fallback: 18; tarefas definem o próprio)
+  --export-batch <caminho.jsonl>
+                        NÃO executa ao vivo: grava o JSONL da matriz para a
+                        Batch API da Maritaca (-50% de custo)
+  --out-dir <dir>       diretório de saída (padrão: .ninho/evals/<runId>)
+  --keep-workspaces     mantém os workspaces temporários das células p/ inspeção
+  --dry-run             enumera as células da matriz sem executar nada
+  --json                resumo final em JSON
+
 No REPL: /effort /model /context /trust /profile /verify /status /help /exit (/quit)`;
 
 export class CliUsageError extends Error {
@@ -75,7 +106,7 @@ export class CliUsageError extends Error {
 }
 
 export interface ParsedCli {
-  command: 'chat' | 'run' | 'doctor' | 'acp';
+  command: 'chat' | 'run' | 'doctor' | 'acp' | 'eval';
   prompt?: string | undefined;
   model?: string | undefined;
   effort?: string | undefined;
@@ -93,6 +124,25 @@ export interface ParsedCli {
   cwd?: string | undefined;
   maxSteps?: number | undefined;
   json?: boolean | undefined;
+  // -- ninho eval -------------------------------------------------------------
+  /** `coding | docs-br | brasil | all` (flag `--suite`). */
+  suite?: string | undefined;
+  /** Ids de tarefa separados por vírgula (flag `--tasks`). */
+  tasks?: string | undefined;
+  /** Ids de braço separados por vírgula (flag `--arms`). */
+  arms?: string | undefined;
+  /** Exclui tarefas `requiresLiveNetwork` (flag `--offline-only`). */
+  offlineOnly?: boolean | undefined;
+  /** Células em paralelo (flag `--concurrency`). */
+  concurrency?: number | undefined;
+  /** Caminho do JSONL Batch (flag `--export-batch`): não executa ao vivo. */
+  exportBatch?: string | undefined;
+  /** Diretório de saída (flag `--out-dir`). */
+  outDir?: string | undefined;
+  /** Mantém os workspaces temporários (flag `--keep-workspaces`). */
+  keepWorkspaces?: boolean | undefined;
+  /** Enumera as células sem executar (flag `--dry-run`). */
+  dryRun?: boolean | undefined;
 }
 
 export function parseCliArgs(argv: readonly string[]): ParsedCli {
@@ -154,6 +204,39 @@ export function parseCliArgs(argv: readonly string[]): ParsedCli {
       case '--json':
         parsed.json = true;
         break;
+      case '--suite':
+        parsed.suite = value();
+        break;
+      case '--tasks':
+        parsed.tasks = value();
+        break;
+      case '--arms':
+        parsed.arms = value();
+        break;
+      case '--offline-only':
+        parsed.offlineOnly = true;
+        break;
+      case '--concurrency': {
+        const raw = value();
+        const n = Number(raw);
+        if (!Number.isInteger(n) || n < 1) {
+          throw new CliUsageError(`--concurrency deve ser um inteiro >= 1 (recebido: ${raw}).`);
+        }
+        parsed.concurrency = n;
+        break;
+      }
+      case '--export-batch':
+        parsed.exportBatch = value();
+        break;
+      case '--out-dir':
+        parsed.outDir = value();
+        break;
+      case '--keep-workspaces':
+        parsed.keepWorkspaces = true;
+        break;
+      case '--dry-run':
+        parsed.dryRun = true;
+        break;
       case '--help':
       case '-h':
         throw new CliUsageError(CLI_HELP);
@@ -184,12 +267,16 @@ export function parseCliArgs(argv: readonly string[]): ParsedCli {
     parsed.command = 'doctor';
     return parsed;
   }
+  if (first === 'eval') {
+    parsed.command = 'eval';
+    return parsed;
+  }
   if (first === 'acp') {
     parsed.command = 'acp';
     return parsed;
   }
   throw new CliUsageError(
-    `Comando desconhecido: ${first}. Use "ninho", "ninho run", "ninho acp" ou "ninho doctor".`,
+    `Comando desconhecido: ${first}. Use "ninho", "ninho run", "ninho eval", "ninho acp" ou "ninho doctor".`,
   );
 }
 
@@ -720,6 +807,160 @@ async function runDoctor(parsed: ParsedCli, deps: RunCliDeps): Promise<number> {
   return 0;
 }
 
+/** Matriz A/B de evals: execução ao vivo ou exportação Batch JSONL. */
+const EVAL_SUITE_CHOICES: readonly string[] = ['coding', 'docs-br', 'brasil', 'all'];
+
+async function runEval(parsed: ParsedCli, deps: RunCliDeps): Promise<number> {
+  const out = deps.out ?? process.stdout;
+  const err = deps.err ?? process.stderr;
+  const cwd = resolve(deps.cwd ?? parsed.cwd ?? process.cwd());
+
+  if (parsed.suite !== undefined && !EVAL_SUITE_CHOICES.includes(parsed.suite)) {
+    throw new CliUsageError(`--suite inválida: ${parsed.suite}. Opções: ${EVAL_SUITE_CHOICES.join(', ')}.`);
+  }
+  if (parsed.effort !== undefined && !(EFFORT_CHOICES as readonly string[]).includes(parsed.effort)) {
+    throw new CliUsageError(`--effort inválido: ${parsed.effort}. Opções: ${EFFORT_CHOICES.join(', ')}.`);
+  }
+
+  const suite: EvalSuiteName | 'all' = parsed.suite === undefined ? 'all' : (parsed.suite as EvalSuiteName | 'all');
+  const taskIds =
+    parsed.tasks === undefined
+      ? undefined
+      : parsed.tasks.split(',').map((id) => id.trim()).filter((id) => id.length > 0);
+
+  let armsFilter: readonly string[] | undefined;
+  if (parsed.arms !== undefined) {
+    const ids = parsed.arms.split(',').map((id) => id.trim()).filter((id) => id.length > 0);
+    const unknown = ids.filter((id) => !DEFAULT_CALIBRATION_ARMS.some((arm) => arm.id === id));
+    if (unknown.length > 0) {
+      throw new CliUsageError(
+        `--arms inválidos: ${unknown.join(', ')}. Opções: ${DEFAULT_CALIBRATION_ARMS.map((a) => a.id).join(', ')}.`,
+      );
+    }
+    armsFilter = ids;
+  }
+
+  const config = loadConfig({
+    cwd,
+    ...(deps.homeDir !== undefined ? { homeDir: deps.homeDir } : {}),
+    ...(deps.env !== undefined ? { env: deps.env } : {}),
+  });
+  const serviceTier: ServiceTier | undefined = parsed.flex === true ? 'flex' : undefined;
+  const effort = parsed.effort as ReasoningEffort | undefined;
+  const brSp = parsed.brSp === true;
+
+  // Exportação Batch JSONL: monta a matriz e sai (nenhuma chamada de chat).
+  if (parsed.exportBatch !== undefined) {
+    const tasks = getEvalTasks({
+      ...(suite !== 'all' ? { suite } : {}),
+      ...(taskIds !== undefined ? { taskIds } : {}),
+      ...(parsed.offlineOnly === true ? { offlineOnly: true } : {}),
+    });
+    if (tasks.length === 0) {
+      write(err, '[ninho] eval: nenhuma tarefa selecionada para exportar.\n');
+      return 1;
+    }
+    const resolvedArms = resolveEvalArms({ ...(armsFilter !== undefined ? { arms: DEFAULT_CALIBRATION_ARMS.filter((a) => armsFilter.includes(a.id)) } : {}), ...(serviceTier !== undefined ? { serviceTier } : {}), ...(brSp ? { brSp: true } : {}), ...(effort !== undefined ? { effort } : {}) });
+    const outPath = resolve(parsed.exportBatch);
+    const result = exportEvalBatchJsonl({ tasks, arms: resolvedArms, outPath, workspaceDir: cwd });
+    const summary = {
+      outPath: result.outPath,
+      lineCount: result.lineCount,
+      estimatedBatchSavingsPct: result.estimatedBatchSavingsPct,
+      arms: resolvedArms.map((a) => a.id),
+      tasks: tasks.map((t) => t.id),
+    };
+    if (parsed.json === true) {
+      write(out, `${JSON.stringify(summary, null, 2)}\n`);
+    } else {
+      write(
+        out,
+        `[ninho eval] JSONL Batch gravado em ${result.outPath} (${result.lineCount} linhas, -${result.estimatedBatchSavingsPct}% na Batch API).\n`,
+      );
+    }
+    return 0;
+  }
+
+  if (parsed.dryRun !== true && config.apiKey.length === 0) {
+    write(err, '[ninho] eval ao vivo exige MARITACA_API_KEY (defina no .env) — ou use --dry-run / --export-batch.\n');
+    return 1;
+  }
+
+  const result = await runEvalMatrix({
+    baseConfig: config,
+    suite,
+    ...(taskIds !== undefined ? { taskIds } : {}),
+    ...(parsed.offlineOnly === true ? { offlineOnly: true } : {}),
+    ...(armsFilter !== undefined
+      ? { arms: DEFAULT_CALIBRATION_ARMS.filter((arm) => armsFilter.includes(arm.id)) }
+      : {}),
+    ...(serviceTier !== undefined ? { serviceTier } : {}),
+    ...(brSp ? { brSp: true } : {}),
+    ...(effort !== undefined ? { effort } : {}),
+    ...(parsed.concurrency !== undefined ? { concurrency: parsed.concurrency } : {}),
+    ...(parsed.maxSteps !== undefined ? { maxSteps: parsed.maxSteps } : {}),
+    workspaceRoot: cwd,
+    ...(parsed.outDir !== undefined ? { outputDir: resolve(parsed.outDir) } : {}),
+    ...(parsed.keepWorkspaces === true ? { keepWorkspaces: true } : {}),
+    ...(parsed.dryRun === true ? { dryRun: true } : {}),
+    onProgress: (ev) => {
+      if (ev.type === 'cell_end') {
+        const outcome = ev.outcome;
+        const pct = Math.round(outcome.score * 100);
+        write(
+          out,
+          `[eval ${ev.index + 1}/${ev.total}] ${ev.taskId} × ${ev.armId} → score ${pct}% | R$ ${formatBrl(outcome.costBrl)} | ${(outcome.durationMs / 1000).toFixed(1)}s${outcome.error !== undefined ? ` | ERRO: ${outcome.error}` : ''}\n`,
+        );
+      }
+    },
+  });
+
+  const recommendations = result.report?.recommendations ?? [];
+  if (parsed.json === true) {
+    write(
+      out,
+      `${JSON.stringify(
+        {
+          runId: result.runId,
+          outputDir: result.outputDir,
+          plannedRuns: result.plannedRuns,
+          ...(result.report !== undefined
+            ? {
+                totalRuns: result.report.metadata.totalRuns,
+                totalCostBrl: result.report.metadata.totalCostBrl,
+                totalDurationMs: result.report.metadata.totalDurationMs,
+                recommendations: recommendations.map((rec) => ({
+                  family: rec.family,
+                  winnerProfile: rec.winnerProfile,
+                  scoreDeltaPp: rec.scoreDeltaPp,
+                  costRatio: rec.costRatio,
+                  crutchToCageHeld: rec.crutchToCageHeld,
+                })),
+              }
+            : { dryRun: true }),
+        },
+        null,
+        2,
+      )}\n`,
+    );
+  } else if (result.report === undefined) {
+    write(out, `[ninho eval] dry-run: ${result.plannedRuns} célula(s) planejada(s). Use sem --dry-run para executar.\n`);
+  } else {
+    write(
+      out,
+      `\n[ninho eval] run ${result.runId} concluído: ${result.report.metadata.totalRuns} execução(ões), R$ ${formatBrl(result.report.metadata.totalCostBrl)} no total.\n`,
+    );
+    for (const rec of recommendations) {
+      write(
+        out,
+        `[ninho eval] default ${rec.family}: ${rec.recommendedProfile} (score ${Math.round(rec.freehandMeanScore * 100)}% freehand vs ${Math.round(rec.guidedMeanScore * 100)}% guided)\n`,
+      );
+    }
+    write(out, `Relatórios: ${result.jsonPath} e ${result.markdownPath}\n`);
+  }
+  return 0;
+}
+
 /** Ponto de entrada da CLI. Retorna o código de saída do processo. */
 export async function runCli(argv: readonly string[], deps: RunCliDeps = {}): Promise<number> {
   let parsed: ParsedCli;
@@ -735,6 +976,8 @@ export async function runCli(argv: readonly string[], deps: RunCliDeps = {}): Pr
     switch (parsed.command) {
       case 'doctor':
         return await runDoctor(parsed, deps);
+      case 'eval':
+        return await runEval(parsed, deps);
       case 'run':
         return await runHeadless(parsed, deps);
       case 'acp':

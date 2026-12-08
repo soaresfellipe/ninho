@@ -4,9 +4,10 @@
  */
 
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import path from 'node:path';
 import type OpenAI from 'openai';
 import { MaritacaClient } from '../../src/provider/maritaca.ts';
 import { AgentSession } from '../../src/runtime/loop.ts';
@@ -307,5 +308,142 @@ describe('runCli run (headless com mock injetado)', () => {
     });
     expect(code).toBe(1);
     expect(errChunks.join('')).toContain('boom offline');
+  });
+});
+
+// -- ninho eval ---------------------------------------------------------------
+
+describe('parseCliArgs eval', () => {
+  test('subcomando eval com todas as flags', () => {
+    const parsed = parseCliArgs([
+      'eval',
+      '--suite', 'coding',
+      '--tasks', 'coding-01,coding-02',
+      '--arms', 's5-freehand,s5-nano-guided',
+      '--offline-only',
+      '--flex',
+      '--br-sp',
+      '--effort', 'low',
+      '--concurrency', '2',
+      '--max-steps', '8',
+      '--export-batch', 'lote.jsonl',
+      '--out-dir', 'C:\\tmp\\evals',
+      '--keep-workspaces',
+      '--dry-run',
+      '--json',
+    ]);
+    expect(parsed.command).toBe('eval');
+    expect(parsed.suite).toBe('coding');
+    expect(parsed.tasks).toBe('coding-01,coding-02');
+    expect(parsed.arms).toBe('s5-freehand,s5-nano-guided');
+    expect(parsed.offlineOnly).toBe(true);
+    expect(parsed.flex).toBe(true);
+    expect(parsed.brSp).toBe(true);
+    expect(parsed.effort).toBe('low');
+    expect(parsed.concurrency).toBe(2);
+    expect(parsed.maxSteps).toBe(8);
+    expect(parsed.exportBatch).toBe('lote.jsonl');
+    expect(parsed.outDir).toBe('C:\\tmp\\evals');
+    expect(parsed.keepWorkspaces).toBe(true);
+    expect(parsed.dryRun).toBe(true);
+    expect(parsed.json).toBe(true);
+  });
+
+  test('eval sem flags: defaults implícitos', () => {
+    const parsed = parseCliArgs(['eval']);
+    expect(parsed.command).toBe('eval');
+    expect(parsed.suite).toBeUndefined(); // 'all' resolvido no runEval
+    expect(parsed.concurrency).toBeUndefined();
+    expect(parsed.dryRun).toBeUndefined();
+  });
+
+  test('valores inválidos → CliUsageError', () => {
+    expect(() => parseCliArgs(['eval', '--concurrency', 'zero'])).toThrow(CliUsageError);
+    expect(() => parseCliArgs(['eval', '--concurrency', '0'])).toThrow(CliUsageError);
+    expect(() => parseCliArgs(['eval', '--suite'])).toThrow(CliUsageError);
+    expect(() => parseCliArgs(['eval', '--export-batch'])).toThrow(CliUsageError);
+  });
+
+  test('ajuda documenta o subcomando eval e suas flags', () => {
+    expect(CLI_HELP).toContain('ninho eval');
+    expect(CLI_HELP).toContain('--offline-only');
+    expect(CLI_HELP).toContain('--export-batch');
+    expect(CLI_HELP).toContain('--concurrency');
+    expect(CLI_HELP).toContain('--keep-workspaces');
+  });
+});
+
+describe('runCli eval', () => {
+  test('dry-run enumera as células e sai 0 sem chave', async () => {
+    const workspace = tempDir();
+    const outChunks: string[] = [];
+    const out = { write: (s: string) => { outChunks.push(s); return true; } } as unknown as NodeJS.WritableStream;
+    const code = await runCli(['eval', '--dry-run', '--suite', 'docs-br'], {
+      env: {},
+      cwd: workspace,
+      homeDir: workspace,
+      out,
+      err: out,
+      interactive: false,
+    });
+    expect(code).toBe(0);
+    const output = outChunks.join('');
+    expect(output).toContain('20 célula(s)'); // 4 braços × 5 tarefas docs-br
+  });
+
+  test('export-batch grava JSONL e sai 0 sem chave', async () => {
+    const workspace = tempDir();
+    const outChunks: string[] = [];
+    const out = { write: (s: string) => { outChunks.push(s); return true; } } as unknown as NodeJS.WritableStream;
+    const batchPath = path.join(workspace, 'lote.jsonl');
+    const code = await runCli(['eval', '--export-batch', batchPath, '--tasks', 'docs-01', '--arms', 's5-freehand,s5-nano-guided'], {
+      env: {},
+      cwd: workspace,
+      homeDir: workspace,
+      out,
+      err: out,
+      interactive: false,
+    });
+    expect(code).toBe(0);
+    expect(existsSync(batchPath)).toBe(true);
+    const output = outChunks.join('');
+    expect(output).toContain('2 linhas');
+    expect(output).toContain('-50%');
+  });
+
+  test('eval ao vivo sem chave → exit code 1 com mensagem', async () => {
+    const workspace = tempDir();
+    const errChunks: string[] = [];
+    const err = { write: (s: string) => { errChunks.push(s); return true; } } as unknown as NodeJS.WritableStream;
+    const code = await runCli(['eval'], {
+      env: {},
+      cwd: workspace,
+      homeDir: workspace,
+      out: err,
+      err,
+      interactive: false,
+    });
+    expect(code).toBe(1);
+    expect(errChunks.join('')).toContain('MARITACA_API_KEY');
+  });
+
+  test('--suite inválida e --arms inválido → CliUsageError (exit 2 via erro fatal)', async () => {
+    const workspace = tempDir();
+    for (const argv of [
+      ['eval', '--suite', 'física'],
+      ['eval', '--arms', 's5-freehand,sabia-9'],
+    ]) {
+      const errChunks: string[] = [];
+      const err = { write: (s: string) => { errChunks.push(s); return true; } } as unknown as NodeJS.WritableStream;
+      const code = await runCli([...argv, '--dry-run'], {
+        env: {},
+        cwd: workspace,
+        homeDir: workspace,
+        out: err,
+        err,
+        interactive: false,
+      });
+      expect(code).toBe(1);
+    }
   });
 });
