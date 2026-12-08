@@ -210,30 +210,52 @@ describe('Fase 3 — AgentSession guided (auto) + compactação + hooks', () => 
     await session.dispose();
   });
 
-  test('compactação automática (ObservationPack) dispara em outputs antigos volumosos; read_file recupera o original', async () => {
+  test('compactação automática (ObservationPack) preserva prefixo em contexto baixo e dispara em lote em orçamento alto', async () => {
     const workspace = tempDir();
-    const bigContent = Array.from({ length: 80 }, (_, i) => `linha ${String(i + 1)}: conteudo verboso ${'x'.repeat(40)}`).join('\n');
+    // ~30k chars para ultrapassar o piso de lote (24k) quando o contexto atingir o limiar alto.
+    const bigContent = Array.from({ length: 400 }, (_, i) => `linha ${String(i + 1)}: conteudo verboso ${'x'.repeat(60)}`).join('\n');
     writeFileSync(join(workspace, 'grande.txt'), bigContent, 'utf8');
 
-    const small = (id: string): MockScript => ({
+    const stepCall = (id: string, inputTokens: number): MockScript => ({
       output: [guidedCall(id, 'shell', { command: `echo passo ${id}`, timeout_s: 10 })],
-      usage: { input: 1_000, cached: 800, output: 20 },
+      usage: { input: inputTokens, cached: Math.floor(inputTokens * 0.9), output: 20 },
     });
-    const captured: Array<Record<string, unknown>> = [];
+
+    // (A) Sessão normal com contexto baixo (~2k tokens): NÃO compacta, preservando KV-cache.
+    const capturedLow: Array<Record<string, unknown>> = [];
+    const lowSession = makeSession({
+      workspaceDir: workspace,
+      captured: capturedLow,
+      scripts: [
+        { output: [guidedCall('c1', 'read_file', { path: 'grande.txt', offset: null, limit: null })], usage: { input: 400, output: 50 } },
+        stepCall('c2', 1_000),
+        stepCall('c3', 1_200),
+        stepCall('c4', 1_400),
+        stepCall('c5', 1_600),
+        stepCall('c6', 1_800),
+        { output: [messageItem('lido sem destruir cache.')], usage: { input: 2_000, cached: 1_900, output: 20 } },
+      ],
+    });
+    const lowResult = await lowSession.runTurn('leia grande.txt em tarefa normal');
+    expect(lowResult.compactedOutputs).toBe(0);
+    await lowSession.dispose();
+
+    // (B) Sessão longa atingindo orçamento alto (>= 120k tokens): compacta em lote único e read_file recupera.
+    const capturedHigh: Array<Record<string, unknown>> = [];
     const session = makeSession({
       workspaceDir: workspace,
-      captured,
+      captured: capturedHigh,
       scripts: [
         {
           output: [guidedCall('c1', 'read_file', { path: 'grande.txt', offset: null, limit: null })],
-          usage: { input: 400, output: 50 },
+          usage: { input: 40_000, output: 50 },
         },
-        small('c2'),
-        small('c3'),
-        small('c4'),
-        small('c5'),
-        small('c6'),
-        { output: [messageItem('lido, comprimido e recuperado.')], usage: { input: 2_000, output: 20 } },
+        stepCall('c2', 60_000),
+        stepCall('c3', 80_000),
+        stepCall('c4', 100_000),
+        stepCall('c5', 130_000), // ultrapassa limiar de 120k → dispara compactação antes do próximo passo
+        stepCall('c6', 45_000),
+        { output: [messageItem('lido, comprimido e recuperado.')], usage: { input: 46_000, output: 20 } },
       ],
     });
 
@@ -251,11 +273,11 @@ describe('Fase 3 — AgentSession guided (auto) + compactação + hooks', () => 
     const packId = /\[ObservationPack\s+(obs-[A-Za-z0-9-]+)/.exec(packPointer ?? '')?.[1] ?? '';
     const pack = loadObservationPack(session.sessionDir, packId);
     expect(pack.output).toContain('linha 1: conteudo verboso');
-    expect(pack.originalChars).toBeGreaterThanOrEqual(1_200);
+    expect(pack.originalChars).toBeGreaterThanOrEqual(24_000);
 
-    // Evento de compactação no log.
+    // Evento de compactação no log (lote único).
     const events = session.store.readEvents();
-    expect(events.some((e) => e.type === 'compaction' && e.compactedCount >= 1)).toBe(true);
+    expect(events.filter((e) => e.type === 'compaction')).toHaveLength(1);
 
     // read_file sobre o caminho do pack devolve o JSON com o original (recuperação).
     const pointerPath = /salvo em (\S+)/.exec(packPointer ?? '')?.[1] ?? '';

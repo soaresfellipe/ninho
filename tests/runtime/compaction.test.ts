@@ -7,6 +7,7 @@ import {
   compactTranscriptItems,
   loadObservationPack,
   readObservationPackFile,
+  shouldAutoCompact,
   type ObservationPackRecord,
 } from '../../src/runtime/compaction.ts';
 import type { ResponseInputItem } from '../../src/types.ts';
@@ -239,5 +240,46 @@ describe('compactTranscriptItems', () => {
     } finally {
       rmSync(sessionDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('shouldAutoCompact — gatilho por orçamento de contexto', () => {
+  function itemsWithOutputs(lengths: number[]): ResponseInputItem[] {
+    const items: ResponseInputItem[] = [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'tarefa' }] },
+    ];
+    lengths.forEach((len, idx) => {
+      items.push({ type: 'function_call', call_id: `c${idx}`, name: 'read_file', arguments: '{}' });
+      items.push({ type: 'function_call_output', call_id: `c${idx}`, output: 'x'.repeat(len) });
+    });
+    return items;
+  }
+
+  test('NÃO dispara em tarefas normais (contexto abaixo do orçamento)', () => {
+    const items = itemsWithOutputs([30_000, 5_000, 5_000, 5_000, 5_000]);
+    expect(shouldAutoCompact({ items, lastContextTokens: 20_000, contextLimit: 1_000_000 })).toBe(false);
+    expect(shouldAutoCompact({ items, lastContextTokens: 80_000, contextLimit: 256_000 })).toBe(false);
+  });
+
+  test('dispara quando lastContextTokens >= 120k (S5/S5-nano) e há lote mínimo (>= 24k chars)', () => {
+    const items = itemsWithOutputs([30_000, 2_000, 2_000, 2_000, 2_000]);
+    expect(shouldAutoCompact({ items, lastContextTokens: 120_000, contextLimit: 1_000_000 })).toBe(true);
+    expect(shouldAutoCompact({ items, lastContextTokens: 120_000, contextLimit: 256_000 })).toBe(true);
+  });
+
+  test('respeita 60% da janela para modelos menores (128k → 76.8k)', () => {
+    const items = itemsWithOutputs([30_000, 1_000, 1_000, 1_000, 1_000]);
+    expect(shouldAutoCompact({ items, lastContextTokens: 70_000, contextLimit: 128_000 })).toBe(false);
+    expect(shouldAutoCompact({ items, lastContextTokens: 77_000, contextLimit: 128_000 })).toBe(true);
+  });
+
+  test('NÃO quebra KV-cache para economizar poucos chars (< 24k elegíveis)', () => {
+    const items = itemsWithOutputs([5_000, 1_000, 1_000, 1_000, 1_000]);
+    expect(shouldAutoCompact({ items, lastContextTokens: 200_000, contextLimit: 1_000_000 })).toBe(false);
+  });
+
+  test('dispara pelo gatilho secundário de caracteres não compactados (>= 180k)', () => {
+    const items = itemsWithOutputs([100_000, 90_000, 1_000, 1_000, 1_000, 1_000]);
+    expect(shouldAutoCompact({ items, lastContextTokens: 10_000, contextLimit: 1_000_000 })).toBe(true);
   });
 });

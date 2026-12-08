@@ -295,6 +295,9 @@ const ZERO_TOTALS: MeterTotals = {
   durationMs: 0,
   toolCostBrl: 0,
   toolCalls: 0,
+  toolInputTokens: 0,
+  toolCachedTokens: 0,
+  toolOutputTokens: 0,
 };
 
 function errorMessage(error: unknown): string {
@@ -455,19 +458,15 @@ export interface ExportEvalBatchJsonlArgs {
  * -50% é intrínseco ao Batch.
  */
 export function buildEvalBatchRequests(args: ExportEvalBatchJsonlArgs): BatchRequestInput[] {
-  const workspaceDir = args.workspaceDir ?? process.cwd();
   const requests: BatchRequestInput[] = [];
   for (const arm of args.arms) {
-    const sessionDir = path.join(workspaceDir, '.ninho', 'sessions', `batch-${arm.id}`);
     const instructions =
       arm.profile === 'guided'
         ? buildGuidedInstructions({
-            workspaceDir,
             platform: 'windows',
-            transcriptPath: path.join(sessionDir, 'transcript.json'),
             enableNativeTools: true,
           })
-        : freehandProfile(sessionDir).instructions;
+        : freehandProfile().instructions;
     const tools = arm.profile === 'guided' ? guidedTools() : freehandTools();
     for (const task of args.tasks) {
       requests.push({

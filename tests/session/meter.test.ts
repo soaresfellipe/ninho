@@ -149,16 +149,16 @@ describe('SessionMeter — acumulação e descontos', () => {
 });
 
 describe('SessionMeter.recordToolCost — tools nativas via ponte', () => {
-  test('custo da ponte soma em totals.costBrl e aparece na linha de status', () => {
+  test('custo da ponte soma em totals.costBrl; tokens ficam separados para não poluir cacheHitRatio da sessão', () => {
     const meter = new SessionMeter({ model: 'S5' });
-    meter.recordTurn({ usage: usage(10_000, 0, 1_000, 500), durationMs: 2_000, now: DAY_BRT });
+    meter.recordTurn({ usage: usage(10_000, 9_500, 1_000, 500), durationMs: 2_000, now: DAY_BRT });
     const turnOnly = meter.totals.costBrl;
 
     const tool = meter.recordToolCost({
       operation: 'data_ocean',
       model: 'sabia-4-thinking',
       costBrl: 0.35,
-      usage: usage(40_000, 0, 8_000, 6_000),
+      usage: usage(40_000, 2_000, 8_000, 6_000),
     });
     expect(tool.costBrl).toBeCloseTo(0.35, 10);
 
@@ -166,10 +166,16 @@ describe('SessionMeter.recordToolCost — tools nativas via ponte', () => {
     expect(totals.toolCalls).toBe(1);
     expect(totals.toolCostBrl).toBeCloseTo(0.35, 10);
     expect(totals.costBrl).toBeCloseTo(turnOnly + 0.35, 10);
-    // Tokens da tool entram nos totais agregados…
-    expect(totals.inputTokens).toBe(50_000);
-    expect(totals.outputTokens).toBe(9_000);
-    // …mas NÃO contam como turno de API.
+    // Tokens da sessão principal permanecem limpos (cacheHitRatio = 95%, não poluído por 40k da tool).
+    expect(totals.inputTokens).toBe(10_000);
+    expect(totals.cachedTokens).toBe(9_500);
+    expect(totals.outputTokens).toBe(1_000);
+    expect(totals.cacheHitRatio).toBeCloseTo(0.95, 10);
+    // Tokens da tool são rastreados em campos dedicados.
+    expect(totals.toolInputTokens).toBe(40_000);
+    expect(totals.toolCachedTokens).toBe(2_000);
+    expect(totals.toolOutputTokens).toBe(8_000);
+    // NÃO contam como turno de API.
     expect(totals.turns).toBe(1);
     expect(meter.formatStatusLine()).toContain('R$');
   });

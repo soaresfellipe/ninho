@@ -51,6 +51,12 @@ export interface MeterTotals {
   toolCostBrl: number;
   /** Chamadas de tool registradas via `recordToolCost`. */
   toolCalls: number;
+  /** Tokens de entrada de tools nativas/subagentes (separados da sessão principal). */
+  toolInputTokens: number;
+  /** Tokens cacheados de tools nativas/subagentes (separados da sessão principal). */
+  toolCachedTokens: number;
+  /** Tokens de saída de tools nativas/subagentes (separados da sessão principal). */
+  toolOutputTokens: number;
 }
 
 function formatTokens(n: number): string {
@@ -86,6 +92,9 @@ export class SessionMeter {
   private totalCostBrl = 0;
   private totalToolCostBrl = 0;
   private toolCallCount = 0;
+  private totalToolInputTokens = 0;
+  private totalToolCachedTokens = 0;
+  private totalToolOutputTokens = 0;
   private totalDurationMs = 0;
   private lastTelemetry: TurnTelemetry | undefined;
   private model: MaritacaModel;
@@ -112,6 +121,9 @@ export class SessionMeter {
       durationMs: this.totalDurationMs,
       toolCostBrl: this.totalToolCostBrl,
       toolCalls: this.toolCallCount,
+      toolInputTokens: this.totalToolInputTokens,
+      toolCachedTokens: this.totalToolCachedTokens,
+      toolOutputTokens: this.totalToolOutputTokens,
     };
   }
 
@@ -197,14 +209,13 @@ export class SessionMeter {
     this.toolCallCount += 1;
     this.totalToolCostBrl += costBrl;
     this.totalCostBrl += costBrl;
+    // Tokens de tools nativas/subagentes são rastreados separadamente para
+    // não distorcer `inputTokens`/`cachedTokens`/`cacheHitRatio` da sessão
+    // principal (o custo BRL continua somado ao `totalCostBrl`).
     if (usage !== undefined && options.cached !== true) {
-      this.totalInputTokens += usage.input_tokens;
-      this.totalCachedTokens += Math.min(usage.input_tokens_details?.cached_tokens ?? 0, usage.input_tokens);
-      this.totalOutputTokens += usage.output_tokens;
-      this.totalReasoningTokens += Math.min(
-        usage.output_tokens_details?.reasoning_tokens ?? 0,
-        usage.output_tokens,
-      );
+      this.totalToolInputTokens += usage.input_tokens;
+      this.totalToolCachedTokens += Math.min(usage.input_tokens_details?.cached_tokens ?? 0, usage.input_tokens);
+      this.totalToolOutputTokens += usage.output_tokens;
     }
     return { costBrl };
   }

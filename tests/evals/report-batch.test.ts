@@ -190,6 +190,31 @@ describe('aggregateEvalReport', () => {
     expect(rec?.wonOnCostTieBreak).toBe(true);
   });
 
+  test('weightedCacheHitRate pondera por volume de tokens e preserva meanCacheHitRate', () => {
+    const arms: EvalArmSpec[] = [
+      { id: 's5-fh', label: 'S5 · freehand', model: 'S5', profile: 'freehand', effort: 'medium', serviceTier: 'standard' },
+    ];
+    const report = aggregateEvalReport({
+      runId: 'weighted-cache',
+      serviceTier: 'standard',
+      arms,
+      outcomes: [
+        // Tarefa pequena: 50% cache (1.000 input, 500 cached)
+        outcome({ taskId: 'small', suite: 'coding', armId: 's5-fh', inputTokens: 1_000, cachedTokens: 500, cacheHitRate: 0.5 }),
+        // Tarefa grande: 98% cache (99.000 input, 97.020 cached)
+        outcome({ taskId: 'large', suite: 'coding', armId: 's5-fh', inputTokens: 99_000, cachedTokens: 97_020, cacheHitRate: 0.98 }),
+      ],
+    });
+    const agg = report.arms[0];
+    expect(agg?.meanCacheHitRate).toBeCloseTo(0.74, 12);
+    expect(agg?.weightedCacheHitRate).toBeCloseTo(97_520 / 100_000, 12);
+    expect(agg?.totalInputTokens).toBe(100_000);
+    expect(agg?.totalCachedTokens).toBe(97_520);
+    const md = renderEvalReportMarkdown(report);
+    expect(md).toContain('97,5%');
+    expect(md).toContain('74,0%');
+  });
+
   test('modelFamily agrupa S5-br-sp em S5 e mantém S5-nano separado', () => {
     expect(modelFamily('S5')).toBe('S5');
     expect(modelFamily('S5-br-sp')).toBe('S5');
@@ -210,7 +235,7 @@ describe('renderEvalReportMarkdown', () => {
     expect(md).toContain('`run-2026-12-08`');
     expect(md).toContain('**Tier de serviço:** standard');
     expect(md).toContain('## Matriz Comparativa A/B');
-    expect(md).toContain('| Braço | Modelo | Perfil | Score Médio | Taxa de Aprovação | Custo Médio (R$) | Cache Hit | Turnos Médios | Tempo Médio |');
+    expect(md).toContain('| Braço | Modelo | Perfil | Score Médio | Taxa de Aprovação | Custo Médio (R$) | Cache Hit (pond.) | Cache Hit (média) | Turnos Médios | Tempo Médio |');
     expect(md).toContain('## Resultado por Suíte');
     expect(md).toContain('### coding');
     expect(md).toContain('### docs-br');

@@ -132,6 +132,9 @@ function fakeTotals() {
     durationMs: 500,
     toolCostBrl: 0,
     toolCalls: 0,
+    toolInputTokens: 0,
+    toolCachedTokens: 0,
+    toolOutputTokens: 0,
   };
 }
 

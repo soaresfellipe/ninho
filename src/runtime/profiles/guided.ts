@@ -92,18 +92,25 @@ export function resolveEffectiveProfile(params: ResolveEffectiveProfileParams): 
 export const GUIDED_EDIT_FILE_TOOL: ToolDefinition = {
   type: 'function',
   name: 'edit_file',
-  description:
-    'Cria ou edita um arquivo de texto dentro do workspace. Com old_str vazio e arquivo inexistente, cria o arquivo (pais inclusos) com new_str. Caso contrário, localiza old_str no arquivo: substitui a ocorrência única, ou todas quando change_all=true. Erros claros se old_str não aparecer ou aparecer mais de uma vez.',
+  description: [
+    'Cria ou aplica uma substituição exata em um arquivo de texto UTF-8 dentro do workspace (escrita atômica; caminhos fora do workspace são rejeitados).',
+    '- Criar arquivo novo: passe `old_str: ""` para um caminho ainda inexistente; diretórios pai são criados automaticamente e o arquivo recebe `new_str`.',
+    '- Editar arquivo existente: inspecione o arquivo com `read_file` antes de editar e forneça `old_str` idêntico ao conteúdo atual (incluindo indentação e quebras de linha), com linhas de contexto suficientes para garantir correspondência única.',
+    '- Prefira o menor patch correto sem reformular trechos não relacionados. Se `old_str` não existir ou ocorrer mais de uma vez (com `change_all` false/null), a chamada retorna erro claro sem alterar o arquivo.',
+  ].join('\n'),
   strict: true,
   parameters: {
     type: 'object',
     properties: {
       path: { type: 'string', description: 'Caminho do arquivo (relativo ao workspace ou absoluto dentro dele).' },
-      old_str: { type: 'string', description: 'Texto exato a substituir. Use string vazia SOMENTE para criar um arquivo novo.' },
-      new_str: { type: 'string', description: 'Texto de substituição (ou conteúdo completo, ao criar).' },
+      old_str: {
+        type: 'string',
+        description: 'Trecho exato a substituir (com contexto suficiente para unicidade). Use "" SOMENTE para criar arquivo novo.',
+      },
+      new_str: { type: 'string', description: 'Texto de substituição (ou conteúdo completo ao criar arquivo novo).' },
       change_all: {
         type: ['boolean', 'null'],
-        description: 'true substitui todas as ocorrências; false/null exige correspondência única.',
+        description: 'true substitui todas as ocorrências; false ou null exige exatamente uma ocorrência.',
       },
     },
     required: ['path', 'old_str', 'new_str', 'change_all'],
@@ -115,20 +122,27 @@ export const GUIDED_EDIT_FILE_TOOL: ToolDefinition = {
 export const GUIDED_READ_FILE_TOOL: ToolDefinition = {
   type: 'function',
   name: 'read_file',
-  description:
-    'Lê um arquivo UTF-8 dentro do workspace ou do diretório da sessão (inclusive ObservationPacks em .ninho/sessions/<id>/observations/*.json e logs em outputs/). Retorna linhas numeradas no formato `12→texto`. Use offset/limit (1-based) para trechos grandes.',
+  description: [
+    'Lê um arquivo UTF-8 dentro do workspace ou do diretório da sessão (caminhos fora dessas raízes são bloqueados). Retorna linhas numeradas no formato `12→texto`.',
+    '- Leitura em lote: quando precisar inspecionar múltiplos arquivos independentes, emita várias chamadas `read_file` em paralelo no mesmo turno para evitar idas e voltas redundantes.',
+    '- Arquivos grandes: use `offset` e `limit` (1-based) para paginar trechos específicos sem poluir o contexto; evite reler arquivos já lidos.',
+    '- Recuperação de `ObservationPack` e logs: quando um resultado antigo aparecer como `[ObservationPack obs-... | ... | salvo em <caminho> | use read_file para recuperar o conteúdo completo]`, chame `read_file` no caminho indicado (dentro de `.ninho/sessions/<id>/observations/*.json`) — o JSON contém o campo `output` verbatim. Também permite ler logs descarregados em `.ninho/sessions/<id>/outputs/*.log`.',
+  ].join('\n'),
   strict: true,
   parameters: {
     type: 'object',
     properties: {
-      path: { type: 'string', description: 'Caminho do arquivo (relativo ao workspace ou absoluto permitido).' },
+      path: {
+        type: 'string',
+        description: 'Caminho do arquivo (relativo ao workspace, ou absoluto dentro do workspace ou do diretório da sessão).',
+      },
       offset: {
         type: ['integer', 'null'],
-        description: 'Primeira linha a ler (1-based). Padrão: 1.',
+        description: 'Primeira linha a ler (1-based). Passe null para começar da linha 1.',
       },
       limit: {
         type: ['integer', 'null'],
-        description: 'Quantidade máxima de linhas. Padrão: 2000.',
+        description: 'Quantidade máxima de linhas retornadas. Passe null para o padrão (2000 linhas).',
       },
     },
     required: ['path', 'offset', 'limit'],
@@ -140,18 +154,25 @@ export const GUIDED_READ_FILE_TOOL: ToolDefinition = {
 export const GUIDED_SEARCH_FILES_TOOL: ToolDefinition = {
   type: 'function',
   name: 'search_files',
-  description:
-    'Busca um padrão (regex; se inválido, busca literal) em arquivos de texto do workspace, ignorando node_modules/, .git/ e .ninho/ (a menos que path aponte para dentro deles). Retorna `caminho:linha: texto`, limitado a max_results (padrão 50). Use glob (ex.: "*.ts") para filtrar por nome.',
+  description: [
+    'Busca um padrão regex (com fallback automático para busca literal se o regex for inválido) em arquivos de texto UTF-8 do workspace ou do diretório da sessão.',
+    '- Ignora automaticamente `node_modules/`, `.git/`, `.ninho/`, binários e arquivos > 1 MB (a menos que `path` aponte explicitamente para dentro de um desses diretórios).',
+    '- Retorna cabeçalho com contagem seguido de linhas `caminho:linha: texto`, limitado a `max_results` (padrão 50, máximo 500).',
+    '- Agrupe buscas independentes em paralelo no mesmo turno e use `glob` (ex.: `"*.ts"`, `"*.json"`) para restringir a pesquisa e evitar ruído.',
+  ].join('\n'),
   strict: true,
   parameters: {
     type: 'object',
     properties: {
-      pattern: { type: 'string', description: 'Padrão regex a procurar no conteúdo.' },
-      path: { type: 'string', description: 'Diretório base da busca (padrão: workspace). Pode apontar para node_modules/.ninho para buscá-los explicitamente.', },
-      glob: { type: ['string', 'null'], description: 'Filtro simples de nome de arquivo (ex.: "*.ts").' },
+      pattern: { type: 'string', description: 'Padrão regex (ou texto literal) a procurar linha a linha no conteúdo.' },
+      path: {
+        type: 'string',
+        description: 'Diretório base da busca (use "." ou caminho relativo ao workspace; pode apontar para node_modules/.ninho explicitamente).',
+      },
+      glob: { type: ['string', 'null'], description: 'Filtro simples de nome de arquivo (ex.: "*.ts"), ou null para todos.' },
       max_results: {
         type: ['integer', 'null'],
-        description: 'Limite de resultados (padrão 50, máximo 500).',
+        description: 'Limite máximo de ocorrências retornadas (padrão 50, teto 500; passe null para o padrão).',
       },
     },
     required: ['pattern', 'path', 'glob', 'max_results'],
@@ -180,41 +201,36 @@ export function guidedTools(): ToolDefinition[] {
 // ---------------------------------------------------------------------------
 
 export interface BuildGuidedInstructionsParams {
-  workspaceDir: string;
+  /** Mantido opcional por compatibilidade; nunca interpolado nas instructions (KV-cache). */
+  workspaceDir?: string | undefined;
   platform: 'windows' | 'posix' | (string & {});
+  /** Mantido opcional por compatibilidade; nunca interpolado nas instructions (KV-cache). */
   transcriptPath?: string | undefined;
   enableNativeTools?: boolean | undefined;
 }
 
 export function buildGuidedInstructions(params: BuildGuidedInstructionsParams): string {
-  const workspace = `\`${params.workspaceDir.replaceAll('\\', '/')}\``;
-  const transcript = params.transcriptPath !== undefined
-    ? `\`${params.transcriptPath.replaceAll('\\', '/')}\``
-    : '`transcript.json` (dentro do diretório da sessão)';
-  const shellName = params.platform === 'windows' ? 'PowerShell 7' : 'Bash';
+  const isWindows = params.platform === 'windows';
+  const shellName = isWindows ? 'PowerShell 7' : 'Bash';
+  const listHint = isWindows
+    ? ' Se precisar listar diretórios no shell PowerShell 7, use `Get-ChildItem -Name` (NUNCA `ls -la`, `find . -type f` ou `cat`).'
+    : ' Só use `shell` para listar arquivos se `read_file`/`search_files` não bastarem.';
   const nativeTools = params.enableNativeTools === true
-    ? `\nNo \`PATH\` há comandos nativos Maritaca, autenticados pela ponte local do Ninho: \`ninho-search "<query>"\` (busca web), \`ninho-data-ocean "<pergunta>" [--out arquivo.md]\` (dados com execução de código), \`ninho-ocr <arquivo>\` (PDFs/imagens), \`ninho-image "<prompt>" [--out saida.png]\` e \`ninho-mcp list [server] | describe <server> <tool> | call <server> <tool> '<json>'\` (tools MCP sob demanda). Prefira-os a reimplementar busca, OCR ou geração de imagem.\n`
+    ? ' Quando precisar de busca web, dados, OCR, imagem ou MCP, use os comandos da ponte no `PATH` (`ninho-search`, `ninho-data-ocean`, `ninho-ocr`, `ninho-image`, `ninho-mcp` — flags completas na definição de `shell`).'
     : '';
 
-  return `Você é o Ninho, um agente de engenharia estruturado no terminal do usuário. Workspace: ${workspace}. Resolva a tarefa em passos curtos e verificáveis.
+  return `Você é o Ninho, um agente de engenharia estruturado no terminal do usuário. Os caminhos do workspace e do \`transcript.json\` chegam no cabeçalho \`[Contexto da sessão]\` da primeira mensagem do usuário. Resolva a tarefa em passos curtos e verificáveis usando \`edit_file\`, \`read_file\`, \`search_files\` e \`shell\` (${shellName}).
 
-Fluxo de trabalho recomendado, em ordem:
+Fluxo recomendado:
+1. Inspecione primeiro com \`read_file\` (direto nos arquivos mencionados no pedido usando caminhos relativos como \`"arquivo.md"\` ou \`"src/index.ts"\`) e \`search_files\` (use \`path: "."\`), agrupando chamadas independentes no mesmo turno.${listHint} Se algum output antigo estiver arquivado como \`ObservationPack\`, recupere-o via \`read_file\` em vez de adivinhar.
+2. Aplique o menor patch exato com \`edit_file\`.
+3. Valide no \`shell\` (testes, typecheck, build) e corrija qualquer falha antes de encerrar.${nativeTools}
 
-1. INSPERIA antes de editar. Use \`search_files(pattern, path, glob, max_results)\` para achar onde o código vive e \`read_file(path, offset, limit)\` para ler os trechos relevantes. Linhas chegam numeradas no formato \`12→texto\`. Não edite às cegas.
-2. EDITE com precisão. Use \`edit_file(path, old_str, new_str, change_all)\`: \`old_str\` deve ser um trecho exato e único do arquivo (inclua linhas de contexto ao redor para garantir unicidade). Com \`old_str\` vazio e arquivo inexistente, a ferramenta cria o arquivo com \`new_str\`. Prefira o menor patch correto; não reformule código que não precisa mudar.
-3. VALIDE com o shell. Use \`shell(command, timeout_s)\` (${shellName}; timeout em segundos, 1 a 86400) para rodar testes, typecheck e builds depois de cada mudança. Corrija o que falhar antes de seguir.
-4. SAÍDAS GRANDES: quando um resultado de ferramenta antigo aparecer como \`[ObservationPack obs-... | ... | use read_file para recuperar o conteúdo completo]\`, o conteúdo original foi arquivado em disco. Para reler o conteúdo completo, chame \`read_file\` no caminho indicado (ele está dentro do diretório da sessão) — o arquivo JSON tem o campo \`output\` com o texto original verbatim. Não tente adivinhar o conteúdo; recupere-o.
-5. HISTÓRICO: seu histórico completo está em ${transcript}. Itens \`reasoning_ref\` são protegidos por um cofre externo e nunca devem receber conteúdo forjado.
-
-Ferramentas disponíveis: \`edit_file\`, \`read_file\`, \`search_files\`, \`shell\`. ${nativeTools}
-Regras de segurança: caminhos fora do workspace são rejeitados; comandos de risco alto no shell pedem confirmação ao usuário; nunca exponha segredos ou chaves de API.
-
-Trabalhe com economia: leia só o necessário, evite repetir buscas idênticas e mantenha o início da conversa constante. Termine o que começou e reporte o resultado de forma concisa, com evidências (comandos rodados e saídas).`;
+Segurança e economia: respeite os limites do workspace, nunca exponha segredos, mantenha o início da conversa constante para preservar o cache de 90% e reporte o resultado de forma concisa com evidências (comandos rodados e saídas).`;
 }
 
 /** Prompt canônico sem interpolação (usado em testes e como texto base). */
 export const GUIDED_INSTRUCTIONS_TEMPLATE = buildGuidedInstructions({
-  workspaceDir: '<workspace>',
   platform: 'windows',
 });
 

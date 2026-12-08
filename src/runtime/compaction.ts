@@ -58,6 +58,77 @@ export interface CompactionResult {
 /** Marca determinística de um ponteiro `ObservationPack` no output. */
 export const OBSERVATION_PACK_MARKER = /^\[ObservationPack\s+([A-Za-z0-9-]+)\s*\|/;
 
+/** Fração padrão da janela de contexto que dispara compactação automática em lote. */
+export const DEFAULT_COMPACTION_CONTEXT_RATIO = 0.6;
+/** Teto padrão de disparo por tokens de contexto (120k para S5 e S5-nano). */
+export const DEFAULT_COMPACTION_MAX_CONTEXT_TOKENS = 120_000;
+/** Gatilho secundário por volume acumulado de outputs não compactados (chars). */
+export const DEFAULT_COMPACTION_UNCOMPACTED_CHARS = 180_000;
+/** Volume mínimo de chars candidatos para compensar a invalidação do prefixo KV-cache. */
+export const DEFAULT_COMPACTION_MIN_BATCH_CHARS = 24_000;
+
+export interface AutoCompactionCheckParams {
+  items: readonly ResponseInputItem[];
+  /** Tokens de entrada do último turno reportado pela API (0 antes do 1º turno). */
+  lastContextTokens: number;
+  /** Janela de contexto do modelo atual (ex.: 1_000_000 para S5, 256_000 para S5-nano). */
+  contextLimit: number;
+  /** Outputs mais recentes mantidos intactos (padrão 4). */
+  keepRecentOutputs?: number | undefined;
+  /** Fração da janela de contexto (padrão 0.6). */
+  contextRatio?: number | undefined;
+  /** Teto de tokens para disparo automático (padrão 120_000). */
+  maxContextTokens?: number | undefined;
+  /** Gatilho secundário em caracteres não compactados (padrão 180_000). */
+  uncompactedOutputCharsThreshold?: number | undefined;
+  /** Volume mínimo de caracteres elegíveis para compactação em lote (padrão 24_000). */
+  minBatchChars?: number | undefined;
+}
+
+/**
+ * Decide se a compactação automática em lote deve disparar no perfil `guided`.
+ *
+ * Evita o "gotejamento" turno a turno que destrói o KV-cache de prefixo:
+ * - só dispara quando o orçamento de contexto atinge um limiar alto
+ *   (`min(floor(contextLimit * 0.6), 120_000)` tokens ou `>= 180_000` chars
+ *   de outputs não compactados);
+ * - exige volume mínimo elegível (`>= 24_000` chars nos outputs antigos) para
+ *   garantir compactação em lote único que realmente recupere contexto.
+ */
+export function shouldAutoCompact(params: AutoCompactionCheckParams): boolean {
+  const keep = Math.max(0, params.keepRecentOutputs ?? 4);
+  const ratio = params.contextRatio ?? DEFAULT_COMPACTION_CONTEXT_RATIO;
+  const maxTokens = params.maxContextTokens ?? DEFAULT_COMPACTION_MAX_CONTEXT_TOKENS;
+  const charsThreshold = params.uncompactedOutputCharsThreshold ?? DEFAULT_COMPACTION_UNCOMPACTED_CHARS;
+  const minBatchChars = params.minBatchChars ?? DEFAULT_COMPACTION_MIN_BATCH_CHARS;
+
+  const outputIdx: number[] = [];
+  let totalUncompactedChars = 0;
+  for (let i = 0; i < params.items.length; i++) {
+    const item = params.items[i];
+    if (item === undefined || !isFunctionCallOutput(item)) continue;
+    outputIdx.push(i);
+    if (isObservationPack(item.output) === null) {
+      totalUncompactedChars += item.output.length;
+    }
+  }
+
+  const candidateIdx = outputIdx.slice(0, Math.max(0, outputIdx.length - keep));
+  if (candidateIdx.length === 0) return false;
+
+  let candidateChars = 0;
+  for (const idx of candidateIdx) {
+    const item = params.items[idx];
+    if (item === undefined || !isFunctionCallOutput(item)) continue;
+    if (isObservationPack(item.output) !== null) continue;
+    candidateChars += item.output.length;
+  }
+  if (candidateChars < minBatchChars) return false;
+
+  const tokenThreshold = Math.min(Math.floor(params.contextLimit * ratio), maxTokens);
+  return params.lastContextTokens >= tokenThreshold || totalUncompactedChars >= charsThreshold;
+}
+
 function sha256(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex');
 }

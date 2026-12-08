@@ -86,8 +86,12 @@ export interface EvalArmAggregate {
   meanScore: number;
   totalCostBrl: number;
   meanCostBrl: number;
-  /** Fração 0..1 média. */
+  /** Fração 0..1 ponderada por tokens: sum(cachedTokens) / sum(inputTokens). */
+  weightedCacheHitRate: number;
+  /** Fração 0..1 média aritmética por tarefa. */
   meanCacheHitRate: number;
+  totalInputTokens: number;
+  totalCachedTokens: number;
   meanTurns: number;
   meanDurationMs: number;
   errorCount: number;
@@ -192,6 +196,9 @@ function aggregateArm(arm: EvalArmSpec, outcomes: readonly EvalTaskOutcome[]): E
   const total = outcomes.length;
   const passed = outcomes.filter((o) => o.passed).length;
   const sum = (pick: (o: EvalTaskOutcome) => number): number => outcomes.reduce((acc, o) => acc + pick(o), 0);
+  const totalInputTokens = sum((o) => o.inputTokens);
+  const totalCachedTokens = sum((o) => o.cachedTokens);
+  const weightedCacheHitRate = totalInputTokens > 0 ? totalCachedTokens / totalInputTokens : 0;
   return {
     armId: arm.id,
     label: arm.label,
@@ -203,7 +210,10 @@ function aggregateArm(arm: EvalArmSpec, outcomes: readonly EvalTaskOutcome[]): E
     meanScore: total === 0 ? 0 : sum((o) => o.score) / total,
     totalCostBrl: sum((o) => o.costBrl),
     meanCostBrl: total === 0 ? 0 : sum((o) => o.costBrl) / total,
+    weightedCacheHitRate,
     meanCacheHitRate: total === 0 ? 0 : sum((o) => o.cacheHitRate) / total,
+    totalInputTokens,
+    totalCachedTokens,
     meanTurns: total === 0 ? 0 : sum((o) => o.turns) / total,
     meanDurationMs: total === 0 ? 0 : sum((o) => o.durationMs) / total,
     errorCount: outcomes.filter((o) => o.error !== undefined).length,
@@ -352,11 +362,11 @@ export function aggregateEvalReport(args: {
 
 function renderArmTable(rows: readonly EvalArmAggregate[]): string {
   const header =
-    '| Braço | Modelo | Perfil | Score Médio | Taxa de Aprovação | Custo Médio (R$) | Cache Hit | Turnos Médios | Tempo Médio |';
-  const separator = '|---|---|---|---|---|---|---|---|---|';
+    '| Braço | Modelo | Perfil | Score Médio | Taxa de Aprovação | Custo Médio (R$) | Cache Hit (pond.) | Cache Hit (média) | Turnos Médios | Tempo Médio |';
+  const separator = '|---|---|---|---|---|---|---|---|---|---|';
   const lines = rows.map(
     (r) =>
-      `| ${r.label} | ${r.model} | ${r.profile} | ${fmtPct(r.meanScore)} | ${fmtPct(r.passRate)} | R$ ${formatBrl(r.meanCostBrl)} | ${fmtPct(r.meanCacheHitRate)} | ${fmtNum(r.meanTurns, 1)} | ${fmtDuration(r.meanDurationMs)} |`,
+      `| ${r.label} | ${r.model} | ${r.profile} | ${fmtPct(r.meanScore)} | ${fmtPct(r.passRate)} | R$ ${formatBrl(r.meanCostBrl)} | ${fmtPct(r.weightedCacheHitRate)} | ${fmtPct(r.meanCacheHitRate)} | ${fmtNum(r.meanTurns, 1)} | ${fmtDuration(r.meanDurationMs)} |`,
   );
   return [header, separator, ...lines].join('\n');
 }

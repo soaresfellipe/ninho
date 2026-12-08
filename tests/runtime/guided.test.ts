@@ -124,27 +124,38 @@ describe('GUIDED_TOOLS — schema strict determinístico', () => {
 });
 
 describe('buildGuidedInstructions', () => {
-  test('prompt estático menciona fluxo, tools e recuperação de ObservationPack', () => {
-    const prompt = buildGuidedInstructions({
-      workspaceDir: 'C:\\dev\\proj',
+  test('prompt 100% estático menciona fluxo, tools e ObservationPack sem interpolar caminhos dinâmicos', () => {
+    const promptA = buildGuidedInstructions({
+      workspaceDir: 'C:\\dev\\proj-a',
       platform: 'windows',
-      transcriptPath: 'C:\\dev\\proj\\.ninho\\sessions\\s1\\transcript.json',
+      transcriptPath: 'C:\\dev\\proj-a\\.ninho\\sessions\\s1\\transcript.json',
       enableNativeTools: true,
     });
-    expect(prompt).toContain('edit_file');
-    expect(prompt).toContain('read_file');
-    expect(prompt).toContain('search_files');
-    expect(prompt).toContain('shell');
-    expect(prompt).toContain('ObservationPack');
-    expect(prompt).toContain('C:/dev/proj/.ninho/sessions/s1/transcript.json');
-    expect(prompt).toContain('ninho-search');
+    const promptB = buildGuidedInstructions({
+      workspaceDir: 'C:\\temp\\ninho-eval-xyz-999',
+      platform: 'windows',
+      transcriptPath: 'C:\\temp\\ninho-eval-xyz-999\\.ninho\\sessions\\s2\\transcript.json',
+      enableNativeTools: true,
+    });
+    // Prefixo byte-idêntico cross-task / cross-session (KV-cache de 90%).
+    expect(promptA).toBe(promptB);
+    expect(promptA).toContain('edit_file');
+    expect(promptA).toContain('read_file');
+    expect(promptA).toContain('search_files');
+    expect(promptA).toContain('shell');
+    expect(promptA).toContain('ObservationPack');
+    expect(promptA).toContain('ninho-search');
+    // Nunca vaza caminhos específicos de workspace/sessão nas instructions.
+    expect(promptA).not.toContain('proj-a');
+    expect(promptA).not.toContain('s1/transcript.json');
+    expect(promptA).not.toContain('ninho-eval-xyz-999');
     // Zero timestamps/contadores dinâmicos.
-    expect(prompt).not.toMatch(/\b20\d{2}-\d{2}-\d{2}\b/);
-    expect(prompt).not.toMatch(/turno \d+/);
+    expect(promptA).not.toMatch(/\b20\d{2}-\d{2}-\d{2}\b/);
+    expect(promptA).not.toMatch(/turno \d+/);
   });
 
   test('sem enableNativeTools não menciona as pontes ninho-*', () => {
-    const prompt = buildGuidedInstructions({ workspaceDir: '/tmp/ws', platform: 'posix' });
+    const prompt = buildGuidedInstructions({ platform: 'posix' });
     expect(prompt).not.toContain('ninho-search');
     expect(prompt).toContain('Bash');
   });

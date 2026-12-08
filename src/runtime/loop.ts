@@ -40,6 +40,7 @@ import type {
   MaritacaModel,
   ReasoningContext,
   ReasoningEffort,
+  ReasoningSummaryMode,
   ReasoningSummaryPart,
   ResponseInputItem,
   ResponseOutputItem,
@@ -49,7 +50,13 @@ import type {
   TrustMode,
   TurnTelemetry,
 } from '../types.ts';
-import { MaritacaClient, extractOutputText, type MaritacaResponse } from '../provider/maritaca.ts';
+import {
+  MaritacaClient,
+  buildPromptCacheKey,
+  extractOutputText,
+  type MaritacaResponse,
+} from '../provider/maritaca.ts';
+import { getModelSpec } from '../provider/pricing.ts';
 import { ReasoningVault } from '../provider/reasoning-vault.ts';
 import { SessionMeter } from '../session/meter.ts';
 import { SessionStore } from '../session/store.ts';
@@ -62,7 +69,7 @@ import {
   guidedTools,
   resolveEffectiveProfile,
 } from './profiles/guided.ts';
-import { compactTranscriptItems } from './compaction.ts';
+import { compactTranscriptItems, shouldAutoCompact } from './compaction.ts';
 import {
   HookRunner,
   createDeclarativeHooksFromConfig,
@@ -86,6 +93,44 @@ import {
 import { clampTimeoutSeconds } from '../hands/interface.ts';
 
 export const DEFAULT_MAX_STEPS = 40;
+
+const SESSION_CONTEXT_HEADER_START = '[Contexto da sessão]';
+const SESSION_CONTEXT_HEADER_END = '[/Contexto da sessão]';
+
+/**
+ * Formata o prefixo fixo de contexto da sessão injetado na primeira mensagem
+ * do usuário (`input[0]`), mantendo `instructions` 100% estáticas cross-task.
+ */
+export function formatFirstTurnUserMessage(params: {
+  userText: string;
+  workspaceDir: string;
+  transcriptPath: string;
+  platform?: 'windows' | 'posix' | (string & {});
+}): string {
+  const ws = params.workspaceDir.replaceAll('\\', '/');
+  const transcript = params.transcriptPath.replaceAll('\\', '/');
+  const shellName =
+    (params.platform ?? (process.platform === 'win32' ? 'windows' : 'posix')) === 'windows'
+      ? 'PowerShell 7'
+      : 'Bash';
+  return (
+    `${SESSION_CONTEXT_HEADER_START}\n` +
+    `- Workspace: ${ws}\n` +
+    `- Transcript: ${transcript}\n` +
+    `- Shell: ${shellName}\n` +
+    `${SESSION_CONTEXT_HEADER_END}\n\n` +
+    `${params.userText}`
+  );
+}
+
+/** Remove o cabeçalho interno `[Contexto da sessão]` ao exibir histórico ao usuário. */
+export function stripSessionContextHeader(text: string): string {
+  if (!text.startsWith(SESSION_CONTEXT_HEADER_START)) return text;
+  const endMarker = `${SESSION_CONTEXT_HEADER_END}\n\n`;
+  const endIdx = text.indexOf(endMarker);
+  if (endIdx === -1) return text;
+  return text.slice(endIdx + endMarker.length);
+}
 
 /** Callbacks de progresso para superfícies (TUI/headless) assinarem. */
 export interface LoopCallbacks {
@@ -965,9 +1010,22 @@ export class AgentSession {
     const profile = this.resolveProfile();
 
     // 1. Mensagem do usuário entra no canônico + projeção em disco.
+    // Na 1ª mensagem de uma sessão nova (input[0]), prefixamos o contexto
+    // específico da sessão (workspace, transcript, shell) para manter
+    // `instructions` 100% estáticas e maximizar o cache de prefixo cross-task.
+    const platform = process.platform === 'win32' ? 'windows' : 'posix';
+    const isFirstSessionMessage = this.transcript.items.length === 0;
+    const messageText = isFirstSessionMessage
+      ? formatFirstTurnUserMessage({
+          userText,
+          workspaceDir: this.workspaceDir,
+          transcriptPath: this.transcript.path,
+          platform,
+        })
+      : userText;
     this.transcript.setCanonical([
       ...this.transcript.items,
-      { type: 'message', role: 'user', content: [{ type: 'input_text', text: userText }] },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: messageText }] },
     ]);
     this.transcript.writeProjection();
 
@@ -992,18 +1050,17 @@ export class AgentSession {
 
     // Perfil efetivo: `guided` usa tools strict + prompt estruturado;
     // `freehand` mantém o contrato original (única tool `shell`).
+    // Nenhum caminho específico da sessão entra em `instructions` (prefixo 100% estático).
     const { instructions, tools } =
       profile === 'guided'
         ? {
             instructions: buildGuidedInstructions({
-              workspaceDir: this.workspaceDir,
-              platform: process.platform === 'win32' ? 'windows' : 'posix',
-              transcriptPath: this.transcript.path,
+              platform,
               enableNativeTools: this.bridge !== undefined,
             }),
             tools: guidedTools(),
           }
-        : freehandProfile(this.sessionDir);
+        : freehandProfile();
 
     // Disclosure progressiva (AGENTS.md + índice de skills): construída UMA
     // vez no construtor e anexada como sufixo estático — os bytes são
@@ -1011,6 +1068,12 @@ export class AgentSession {
     const progressiveBlock = this.progressiveContext?.block ?? '';
     const fullInstructions =
       progressiveBlock.length > 0 ? `${instructions}\n\n${progressiveBlock}` : instructions;
+    const promptCacheKey = buildPromptCacheKey({
+      model: this.model,
+      profile,
+      instructions: fullInstructions,
+      tools,
+    });
 
     const stats = {
       steps: 0,
@@ -1058,10 +1121,20 @@ export class AgentSession {
         this.callbacks.onRollbackFeedback?.(detail);
       }
 
-      // 2a-bis. Compactação reversível (ObservationPack): automática no modo
-      // `guided` (limiares de compaction.ts) ou sinalizada por hook pre_turn.
+      // 2a-bis. Compactação reversível (ObservationPack): por orçamento alto de
+      // contexto em lote único no modo `guided` (evita destruir o KV-cache em
+      // tarefas normais) ou quando explicitamente solicitada via hook `pre_turn`.
       // NÃO toca em itens `reasoning` nem remove pares `call_id`.
-      if (profile === 'guided' || pendingCompact) {
+      const lastContextTokens = this.meter.lastTurn?.contextTokens ?? 0;
+      const contextLimit = this.meter.lastTurn?.contextLimit ?? getModelSpec(this.model).contextWindow;
+      const triggerAutoCompact =
+        profile === 'guided' &&
+        shouldAutoCompact({
+          items: this.transcript.items,
+          lastContextTokens,
+          contextLimit,
+        });
+      if (pendingCompact || triggerAutoCompact) {
         pendingCompact = false;
         const compaction = compactTranscriptItems({
           items: this.transcript.items,
@@ -1091,17 +1164,30 @@ export class AgentSession {
       const stepStart = Date.now();
       let result;
       try {
+        // Em modo não-interativo / eval, omitimos `reasoning.summary` para
+        // reduzir latência por turno sem afetar qualidade ou cache.
+        const reasoningConfig: {
+          effort: ReasoningEffort;
+          summary?: ReasoningSummaryMode | undefined;
+          context: ReasoningContext;
+        } = {
+          effort: this.effort,
+          context: this.reasoningContext,
+          ...(this.interactive ? { summary: this.config.reasoningSummary } : {}),
+        };
         result = await this.client.streamResponse(
           {
             model: this.model,
             input: [...this.transcript.items],
             instructions: fullInstructions,
             tools,
-            reasoning: {
-              effort: this.effort,
-              summary: this.config.reasoningSummary,
-              context: this.reasoningContext,
-            },
+            reasoning: reasoningConfig,
+            promptCacheKey,
+            // Modelos S5 fortes em `guided` se beneficiam de `parallel_tool_calls: true`;
+            // no `S5-nano` omitir mantém o default estável sem degradar score.
+            ...(profile === 'guided' && !this.model.toLowerCase().includes('nano')
+              ? { parallelToolCalls: true }
+              : {}),
             ...(this.serviceTier !== undefined ? { serviceTier: this.serviceTier } : {}),
           },
           {
