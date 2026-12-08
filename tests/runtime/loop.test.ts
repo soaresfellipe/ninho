@@ -12,7 +12,12 @@ import type OpenAI from 'openai';
 import { DEFAULT_CONFIG } from '../../src/config.ts';
 import { createLocalHand } from '../../src/hands/index.ts';
 import { MaritacaClient } from '../../src/provider/maritaca.ts';
-import { AgentSession, type AgentSessionOptions } from '../../src/runtime/loop.ts';
+import {
+  AgentSession,
+  formatFirstTurnUserMessage,
+  stripSessionContextHeader,
+  type AgentSessionOptions,
+} from '../../src/runtime/loop.ts';
 import type { Hand, ResponseInputItem, ResponseOutputItem, SessionEvent, TokenUsage } from '../../src/types.ts';
 
 const dirs: string[] = [];
@@ -425,5 +430,119 @@ describe('AgentSession — hand real (pwsh) e retomada de sessão', () => {
     const resumedInput = captured2[0]!.params.input as Array<Record<string, unknown>>;
     // Histórico reenviado inclui o output do echo da sessão anterior.
     expect(resumedInput.some((item) => item['type'] === 'function_call_output')).toBe(true);
+  });
+});
+
+describe('AgentSession — invariantes de KV-cache (P0/P1)', () => {
+  test('instructions e prompt_cache_key são 100% idênticos entre sessões/workspaces; contexto vai só no input[0]', async () => {
+    const s1 = makeSession({
+      workspaceDir: tempDir(),
+      scripts: [
+        { output: [messageItem('r1')], usage: { input: 200, cached: 0, output: 10 } },
+        { output: [messageItem('r2')], usage: { input: 300, cached: 200, output: 10 } },
+      ],
+    });
+    const s2 = makeSession({
+      workspaceDir: tempDir(),
+      scripts: [{ output: [messageItem('r3')], usage: { input: 200, cached: 200, output: 10 } }],
+    });
+
+    await s1.session.runTurn('primeira pergunta');
+    await s1.session.runTurn('segunda pergunta');
+    await s2.session.runTurn('outra tarefa');
+
+    const p1 = s1.captured[0]!.params as Record<string, unknown>;
+    const p2 = s2.captured[0]!.params as Record<string, unknown>;
+
+    // instructions e prompt_cache_key byte-idênticos entre workspaces distintos!
+    expect(p1['instructions']).toBe(p2['instructions']);
+    expect(String(p1['instructions'])).not.toContain(s1.session.workspaceDir.replaceAll('\\', '/'));
+    expect(String(p1['instructions'])).not.toContain(s1.session.sessionDir.replaceAll('\\', '/'));
+    expect(p1['prompt_cache_key']).toBe(p2['prompt_cache_key']);
+    expect(String(p1['prompt_cache_key'])).toMatch(/^ninho:S5:guided:[0-9a-f]{16}$/);
+
+    // Contexto da sessão aparece SOMENTE em input[0] e NÃO é reescrito no turno 2.
+    const turn2Input = s1.captured[1]!.params.input as Array<{
+      type: string;
+      role?: string;
+      content?: Array<{ text?: string }>;
+    }>;
+    const userMsgs = turn2Input.filter((i) => i.type === 'message' && i.role === 'user');
+    expect(userMsgs).toHaveLength(2);
+    const msg0 = userMsgs[0]?.content?.[0]?.text ?? '';
+    const msg1 = userMsgs[1]?.content?.[0]?.text ?? '';
+    expect(msg0).toContain('[Contexto da sessão]');
+    expect(msg0).toContain(s1.session.workspaceDir.replaceAll('\\', '/'));
+    expect(msg0).toContain(s1.session.transcript.path.replaceAll('\\', '/'));
+    expect(stripSessionContextHeader(msg0)).toBe('primeira pergunta');
+    expect(msg1).toBe('segunda pergunta');
+
+    // Helper puro: ida e volta limpa.
+    const formatted = formatFirstTurnUserMessage({
+      userText: 'olá',
+      workspaceDir: 'C:\\ws',
+      transcriptPath: 'C:\\ws\\transcript.json',
+      platform: 'windows',
+    });
+    expect(stripSessionContextHeader(formatted)).toBe('olá');
+  });
+
+  test('reasoning.summary é omitido quando interactive=false e enviado quando interactive=true', async () => {
+    const headless = makeSession({
+      interactive: false,
+      scripts: [{ output: [messageItem('ok')], usage: { input: 100, output: 10 } }],
+    });
+    const tui = makeSession({
+      interactive: true,
+      scripts: [{ output: [messageItem('ok')], usage: { input: 100, output: 10 } }],
+    });
+
+    await headless.session.runTurn('teste headless');
+    await tui.session.runTurn('teste tui');
+
+    const headlessReasoning = headless.captured[0]!.params.reasoning as Record<string, unknown>;
+    const tuiReasoning = tui.captured[0]!.params.reasoning as Record<string, unknown>;
+    expect(headlessReasoning['summary']).toBeUndefined();
+    expect(headlessReasoning['context']).toBe('all_turns');
+    expect(tuiReasoning['summary']).toBe('auto');
+    expect(tuiReasoning['context']).toBe('all_turns');
+  });
+
+  test('guided envia parallel_tool_calls: true para S5 e omite para S5-nano', async () => {
+    const wsS5 = tempDir();
+    const capturedS5: CapturedCall[] = [];
+    const sessionS5 = new AgentSession({
+      config: { ...DEFAULT_CONFIG, apiKey: 'k', model: 'S5', reasoningEffort: 'medium', profile: 'guided', autoProfile: false },
+      workspaceDir: wsS5,
+      sessionId: 's_guided_s5',
+      client: new MaritacaClient({
+        apiKey: 'k',
+        baseUrl: 'https://chat.maritaca.ai/api',
+        client: mockOpenAI([{ output: [messageItem('ok')], usage: { input: 100, output: 10 } }], capturedS5),
+      }),
+      hand: new FakeHand(),
+      interactive: false,
+    });
+    await sessionS5.runTurn('teste guided s5');
+    expect((capturedS5[0]!.params as Record<string, unknown>)['parallel_tool_calls']).toBe(true);
+    await sessionS5.dispose();
+
+    const wsNano = tempDir();
+    const capturedNano: CapturedCall[] = [];
+    const sessionNano = new AgentSession({
+      config: { ...DEFAULT_CONFIG, apiKey: 'k', model: 'S5-nano', reasoningEffort: 'medium', profile: 'guided', autoProfile: false },
+      workspaceDir: wsNano,
+      sessionId: 's_guided_nano',
+      client: new MaritacaClient({
+        apiKey: 'k',
+        baseUrl: 'https://chat.maritaca.ai/api',
+        client: mockOpenAI([{ output: [messageItem('ok')], usage: { input: 100, output: 10 } }], capturedNano),
+      }),
+      hand: new FakeHand(),
+      interactive: false,
+    });
+    await sessionNano.runTurn('teste guided nano');
+    expect((capturedNano[0]!.params as Record<string, unknown>)['parallel_tool_calls']).toBeUndefined();
+    await sessionNano.dispose();
   });
 });

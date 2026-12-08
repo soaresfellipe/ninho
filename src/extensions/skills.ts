@@ -194,18 +194,18 @@ function skillBody(raw: string): string {
 // AGENTS.md
 // ---------------------------------------------------------------------------
 
-/** Recorta conteúdo longo com marcador de truncamento explícito. */
-function capContent(content: string, maxChars: number, path: string): string {
+/** Recorta conteúdo longo com marcador de truncamento explícito (caminho relativo estável). */
+function capContent(content: string, maxChars: number, relPath: string): string {
   if (content.length <= maxChars) return content;
   const truncated = content.slice(0, maxChars);
-  return `${truncated}\n\n<!-- ninho: AGENTS.md truncado de ${content.length} para ${maxChars} caracteres; leia o arquivo completo em ${toPosix(path)} para o restante -->`;
+  return `${truncated}\n\n<!-- ninho: AGENTS.md truncado de ${content.length} para ${maxChars} caracteres; leia o arquivo completo em ${toPosix(relPath)} para o restante -->`;
 }
 
 function readRootAgentsDoc(workspaceDir: string, maxRootChars: number): AgentsRootDoc | undefined {
   const path = join(workspaceDir, AGENTS_FILE);
   const raw = safeRead(path);
   if (raw === undefined) return undefined;
-  return { path, relPath: AGENTS_FILE, content: capContent(raw, maxRootChars, path) };
+  return { path, relPath: AGENTS_FILE, content: capContent(raw, maxRootChars, AGENTS_FILE) };
 }
 
 function walkNestedAgentsDocs(rootDir: string, dir: string, out: AgentsNestedDoc[]): void {
@@ -334,9 +334,9 @@ export function loadSkillBody(nameOrPath: string, options: LoadSkillOptions): st
 // Bloco de contexto progressivo (byte-estável para o prefixo do KV-cache)
 // ---------------------------------------------------------------------------
 
-/** Caminho exibido no bloco: relativo ao workspace quando dentro dele. */
+/** Caminho exibido no bloco: relativo ao workspace quando dentro dele (nunca vaza dir temporário). */
 function displayPath(path: string, workspaceDir: string): string {
-  const rel = relative(workspaceDir, path);
+  const rel = relative(resolve(workspaceDir), resolve(path));
   if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) return toPosix(path);
   return toPosix(rel);
 }

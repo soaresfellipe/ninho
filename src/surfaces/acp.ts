@@ -26,7 +26,7 @@ import { join, resolve as resolvePath } from 'node:path';
 import { ensureSessionDir, resolveEffectiveModel, type ConfigOverrides, type NinhoConfig } from '../config.ts';
 import { MaritacaClient } from '../provider/maritaca.ts';
 import { createLocalHand } from '../hands/index.ts';
-import { AgentSession, type AgentSessionOptions } from '../runtime/loop.ts';
+import { AgentSession, stripSessionContextHeader, type AgentSessionOptions } from '../runtime/loop.ts';
 import { formatBrl, type MeterTotals } from '../session/meter.ts';
 import type {
   HarnessProfile,
@@ -441,6 +441,9 @@ export class AgentSessionManagedSession implements AcpManagedSession {
     let durationMs = 0;
     let toolCostBrl = 0;
     let toolCalls = 0;
+    let toolInputTokens = 0;
+    let toolCachedTokens = 0;
+    let toolOutputTokens = 0;
     try {
       for (const event of this.agent.store.readEvents()) {
         if (event.type === 'turn_end') {
@@ -460,6 +463,14 @@ export class AgentSessionManagedSession implements AcpManagedSession {
           toolCalls += 1;
           toolCostBrl += event.costBrl;
           costBrl += event.costBrl;
+          if (event.usage !== undefined && event.cached !== true) {
+            toolInputTokens += event.usage.input_tokens;
+            toolCachedTokens += Math.min(
+              event.usage.input_tokens_details?.cached_tokens ?? 0,
+              event.usage.input_tokens,
+            );
+            toolOutputTokens += event.usage.output_tokens;
+          }
         }
       }
     } catch {
@@ -476,6 +487,9 @@ export class AgentSessionManagedSession implements AcpManagedSession {
       durationMs,
       toolCostBrl,
       toolCalls,
+      toolInputTokens,
+      toolCachedTokens,
+      toolOutputTokens,
     };
   }
 
@@ -484,9 +498,10 @@ export class AgentSessionManagedSession implements AcpManagedSession {
     for (const item of this.agent.transcript.items) {
       if (item.type !== 'message') continue;
       if (item.role !== 'user' && item.role !== 'assistant') continue;
-      const text = item.content
+      const rawText = item.content
         .map((part) => (part.type === 'input_text' || part.type === 'output_text' ? part.text : ''))
         .join('');
+      const text = item.role === 'user' ? stripSessionContextHeader(rawText) : rawText;
       if (text.length > 0) items.push({ role: item.role, text });
     }
     return items;

@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  buildPromptCacheKey,
   buildRequestParams,
   extractOutputText,
   MaritacaApiError,
@@ -156,6 +157,24 @@ describe('buildRequestParams', () => {
   test('service_tier flex enviado; standard omitido', () => {
     expect(buildRequestParams({ ...base, serviceTier: 'flex' })['service_tier']).toBe('flex');
     expect(buildRequestParams({ ...base, serviceTier: 'standard' })).not.toHaveProperty('service_tier');
+  });
+
+  test('promptCacheKey vira prompt_cache_key; buildPromptCacheKey é determinístico', () => {
+    const body = buildRequestParams({ ...base, promptCacheKey: 'ninho:S5:freehand:0123456789abcdef' });
+    expect(body['prompt_cache_key']).toBe('ninho:S5:freehand:0123456789abcdef');
+    expect(buildRequestParams({ ...base, promptCacheKey: '' })).not.toHaveProperty('prompt_cache_key');
+
+    const toolsA: ToolDefinition[] = [
+      { type: 'function', name: 'shell', description: 'd', parameters: { b: 1, a: 2 }, strict: true },
+      { type: 'function', name: 'abc', description: 'x', parameters: { z: 1, y: 2 } },
+    ];
+    const toolsB: ToolDefinition[] = [toolsA[1]!, toolsA[0]!];
+    const k1 = buildPromptCacheKey({ model: 'S5', profile: 'guided', instructions: 'inst', tools: toolsA });
+    const k2 = buildPromptCacheKey({ model: 'S5', profile: 'guided', instructions: 'inst', tools: toolsB });
+    const k3 = buildPromptCacheKey({ model: 'S5-nano', profile: 'guided', instructions: 'inst', tools: toolsA });
+    expect(k1).toBe(k2);
+    expect(k1).toMatch(/^ninho:S5:guided:[0-9a-f]{16}$/);
+    expect(k1).not.toBe(k3);
   });
 
   test('corpo é byte-idêntico entre chamadas (cache de prefixo)', () => {

@@ -16,6 +16,7 @@
  *   para preservar o prefixo de cache de 90%.
  */
 
+import { createHash } from 'node:crypto';
 import OpenAI from 'openai';
 import type {
   Response as MaritacaResponse,
@@ -123,6 +124,8 @@ export interface CreateResponseOptions {
   textFormat?: { name: string; schema: Record<string, unknown> } | undefined;
   serviceTier?: ServiceTier | undefined;
   parallelToolCalls?: boolean | undefined;
+  /** Chave determinística de afinidade de KV-cache (enviada como `prompt_cache_key`). */
+  promptCacheKey?: string | undefined;
   /** Força a variante `-br-sp` nesta chamada (sobrepõe o valor do cliente). */
   brSp?: boolean | undefined;
   /**
@@ -194,7 +197,33 @@ export function buildRequestParams(options: CreateResponseOptions): Record<strin
     body['parallel_tool_calls'] = options.parallelToolCalls;
   }
 
+  if (options.promptCacheKey !== undefined && options.promptCacheKey.length > 0) {
+    body['prompt_cache_key'] = options.promptCacheKey;
+  }
+
   return body;
+}
+
+/**
+ * Deriva uma chave determinística de afinidade de cache de prefixo por
+ * `(model, profile, sha256(instructions + stableStringify(tools)).slice(0, 16))`.
+ * Mesmas instructions + tools + modelo + perfil produzem a mesma chave em
+ * todas as sessões e tarefas.
+ */
+export function buildPromptCacheKey(params: {
+  model: MaritacaModel;
+  profile: string;
+  instructions: string;
+  tools?: readonly ToolDefinition[] | undefined;
+}): string {
+  const normalized = normalizeTools(params.tools) ?? [];
+  const hash = createHash('sha256')
+    .update(params.instructions, 'utf8')
+    .update('\0', 'utf8')
+    .update(stableStringify(normalized), 'utf8')
+    .digest('hex')
+    .slice(0, 16);
+  return `ninho:${String(params.model)}:${params.profile}:${hash}`;
 }
 
 /**

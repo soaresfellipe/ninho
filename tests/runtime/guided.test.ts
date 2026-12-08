@@ -19,12 +19,12 @@ import { FREEHAND_SHELL_TOOL } from '../../src/runtime/profiles/freehand.ts';
 import type { ReasoningEffort } from '../../src/types.ts';
 
 describe('recommendProfileForModel', () => {
-  const guidedModels = ['S5-nano', 'S5-nano-br-sp', 'sabiazinho-4', 'sabiazinho-4-br-sp', 'sabia-4', 'sabia-4-br-sp'];
-  const freehandModels = ['S5', 'S5-br-sp', 'sabia-4-thinking', 'sabia-4-thinking-br-sp'];
+  const guidedModels = ['S5', 'S5-br-sp', 'S5-nano', 'S5-nano-br-sp', 'sabiazinho-4', 'sabiazinho-4-br-sp', 'sabia-4', 'sabia-4-br-sp'];
+  const freehandModels = ['sabia-4-thinking', 'sabia-4-thinking-br-sp'];
   const lowEfforts: ReasoningEffort[] = ['none', 'minimal', 'low'];
   const highEfforts: ReasoningEffort[] = ['medium', 'high', 'xhigh', 'max'];
 
-  test('modelos compactos/intermediários → guided (com ou sem esforço)', () => {
+  test('S5 e modelos compactos/intermediários → guided (com ou sem esforço)', () => {
     for (const model of guidedModels) {
       expect(recommendProfileForModel(model)).toBe('guided');
       for (const effort of [...lowEfforts, ...highEfforts]) {
@@ -33,7 +33,7 @@ describe('recommendProfileForModel', () => {
     }
   });
 
-  test('modelos fortes com effort >= medium → freehand', () => {
+  test('sabia-4-thinking com effort >= medium → freehand', () => {
     for (const model of freehandModels) {
       expect(recommendProfileForModel(model)).toBe('freehand');
       for (const effort of highEfforts) {
@@ -57,20 +57,23 @@ describe('recommendProfileForModel', () => {
 });
 
 describe('resolveEffectiveProfile', () => {
-  test('requestedProfile explícito é respeitado sem autoProfile', () => {
+  test('requestedProfile explícito é respeitado sem autoProfile (incl. --profile freehand no S5)', () => {
+    expect(resolveEffectiveProfile({ requestedProfile: 'freehand', model: 'S5', reasoningEffort: 'medium' })).toBe('freehand');
     expect(resolveEffectiveProfile({ requestedProfile: 'freehand', model: 'S5-nano' })).toBe('freehand');
-    expect(resolveEffectiveProfile({ requestedProfile: 'guided', model: 'S5', reasoningEffort: 'xhigh' })).toBe('guided');
+    expect(resolveEffectiveProfile({ requestedProfile: 'guided', model: 'sabia-4-thinking', reasoningEffort: 'xhigh' })).toBe('guided');
   });
 
   test('autoProfile ativo ignora o pedido e usa a recomendação', () => {
     expect(resolveEffectiveProfile({ requestedProfile: 'freehand', model: 'S5-nano', autoProfile: true })).toBe('guided');
-    expect(resolveEffectiveProfile({ requestedProfile: 'guided', model: 'S5', reasoningEffort: 'high', autoProfile: true })).toBe('freehand');
+    expect(resolveEffectiveProfile({ requestedProfile: 'freehand', model: 'S5', reasoningEffort: 'high', autoProfile: true })).toBe('guided');
+    expect(resolveEffectiveProfile({ requestedProfile: 'guided', model: 'sabia-4-thinking', reasoningEffort: 'high', autoProfile: true })).toBe('freehand');
   });
 
   test("'auto' ou ausente cai na recomendação por modelo/esforço", () => {
     expect(resolveEffectiveProfile({ requestedProfile: 'auto', model: 'sabiazinho-4' })).toBe('guided');
     expect(resolveEffectiveProfile({ model: 'S5', reasoningEffort: 'low' })).toBe('guided');
-    expect(resolveEffectiveProfile({ model: 'S5', reasoningEffort: 'medium' })).toBe('freehand');
+    expect(resolveEffectiveProfile({ model: 'S5', reasoningEffort: 'medium' })).toBe('guided');
+    expect(resolveEffectiveProfile({ model: 'sabia-4-thinking', reasoningEffort: 'medium' })).toBe('freehand');
   });
 });
 
@@ -124,27 +127,38 @@ describe('GUIDED_TOOLS — schema strict determinístico', () => {
 });
 
 describe('buildGuidedInstructions', () => {
-  test('prompt estático menciona fluxo, tools e recuperação de ObservationPack', () => {
-    const prompt = buildGuidedInstructions({
-      workspaceDir: 'C:\\dev\\proj',
+  test('prompt 100% estático menciona fluxo, tools e ObservationPack sem interpolar caminhos dinâmicos', () => {
+    const promptA = buildGuidedInstructions({
+      workspaceDir: 'C:\\dev\\proj-a',
       platform: 'windows',
-      transcriptPath: 'C:\\dev\\proj\\.ninho\\sessions\\s1\\transcript.json',
+      transcriptPath: 'C:\\dev\\proj-a\\.ninho\\sessions\\s1\\transcript.json',
       enableNativeTools: true,
     });
-    expect(prompt).toContain('edit_file');
-    expect(prompt).toContain('read_file');
-    expect(prompt).toContain('search_files');
-    expect(prompt).toContain('shell');
-    expect(prompt).toContain('ObservationPack');
-    expect(prompt).toContain('C:/dev/proj/.ninho/sessions/s1/transcript.json');
-    expect(prompt).toContain('ninho-search');
+    const promptB = buildGuidedInstructions({
+      workspaceDir: 'C:\\temp\\ninho-eval-xyz-999',
+      platform: 'windows',
+      transcriptPath: 'C:\\temp\\ninho-eval-xyz-999\\.ninho\\sessions\\s2\\transcript.json',
+      enableNativeTools: true,
+    });
+    // Prefixo byte-idêntico cross-task / cross-session (KV-cache de 90%).
+    expect(promptA).toBe(promptB);
+    expect(promptA).toContain('edit_file');
+    expect(promptA).toContain('read_file');
+    expect(promptA).toContain('search_files');
+    expect(promptA).toContain('shell');
+    expect(promptA).toContain('ObservationPack');
+    expect(promptA).toContain('ninho-search');
+    // Nunca vaza caminhos específicos de workspace/sessão nas instructions.
+    expect(promptA).not.toContain('proj-a');
+    expect(promptA).not.toContain('s1/transcript.json');
+    expect(promptA).not.toContain('ninho-eval-xyz-999');
     // Zero timestamps/contadores dinâmicos.
-    expect(prompt).not.toMatch(/\b20\d{2}-\d{2}-\d{2}\b/);
-    expect(prompt).not.toMatch(/turno \d+/);
+    expect(promptA).not.toMatch(/\b20\d{2}-\d{2}-\d{2}\b/);
+    expect(promptA).not.toMatch(/turno \d+/);
   });
 
   test('sem enableNativeTools não menciona as pontes ninho-*', () => {
-    const prompt = buildGuidedInstructions({ workspaceDir: '/tmp/ws', platform: 'posix' });
+    const prompt = buildGuidedInstructions({ platform: 'posix' });
     expect(prompt).not.toContain('ninho-search');
     expect(prompt).toContain('Bash');
   });

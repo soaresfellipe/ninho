@@ -218,7 +218,7 @@ describe('Fase 4 — zero-bloat MCP + skills + ACP', () => {
     expect(JSON.stringify(stepB['tools'])).not.toContain('mock24');
     // Nenhuma schema de tool MCP apareceu como tool da API.
     const toolNames = (stepB['tools'] as Array<{ name?: string }>).map((t) => t.name);
-    expect(toolNames).toEqual(['shell']);
+    expect(toolNames).toEqual(['edit_file', 'read_file', 'search_files', 'shell']);
 
     expect(sessionB.mcpServerCount).toBe(1);
     // Ainda preguiçoso: a chamada de API não conectou nenhum servidor MCP.

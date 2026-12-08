@@ -47,6 +47,9 @@ function fakeTotals(seed: number): MeterTotals {
     durationMs: 1000 + seed * 100,
     toolCostBrl: 0,
     toolCalls: 0,
+    toolInputTokens: 0,
+    toolCachedTokens: 0,
+    toolOutputTokens: 0,
   };
 }
 
@@ -333,7 +336,8 @@ describe('exportEvalBatchJsonl', () => {
     expect(freehandTools[0]?.name).toBe('shell');
     const freehandInstructions = freehandBody['instructions'] as string;
     expect(freehandInstructions).toContain('exatamente uma ferramenta');
-    expect(freehandInstructions).toContain('C:/ws-eval'.replaceAll('/', '/'));
+    // Prefixo 100% estático: nunca interpola workspaceDir nas instructions.
+    expect(freehandInstructions).not.toContain('C:/ws-eval');
 
     const guided = porId.get('s5-nano-guided:docs-02');
     expect(guided).toBeDefined();

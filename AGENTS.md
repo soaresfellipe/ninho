@@ -46,9 +46,15 @@ Base URL: `https://chat.maritaca.ai/api` (Responses API, `POST /v1/responses`).
 3. **Nunca assuma `output[0]` como mensagem:** o primeiro item pode ser
    `reasoning`. Leia texto filtrando itens `message` ou via `output_text`.
 4. **`reasoning.content` na entrada deve ser `[]`** para `S5` (texto → `400`).
-5. **Prefixo estável para o cache de 90%:** zero timestamps dinâmicos em
-   `instructions`, ordem determinística de `tools`, JSON serializado de forma
-   estável (chaves ordenadas).
+5. **Prefixo estável para o cache de 90%:** `instructions` 100% estáticas
+   (zero timestamps, contadores ou paths dinâmicos de workspace/sessão — o
+   bloco `[Contexto da sessão]` entra apenas em `input[0]`), ordem
+   determinística de `tools`, JSON serializado com chaves ordenadas,
+   `prompt_cache_key` determinístico e compactação `ObservationPack` em lote
+   por orçamento (nunca a cada turno). Na Maritaca, blocos de KV-cache são
+   quantizados em `1.600` tokens (`S5`) e `1.088` tokens (`S5-nano`); schemas
+   de `tools` entram no prefixo de KV-cache sem ser faturados em
+   `usage.input_tokens`.
 6. **`temperature` é ignorada** por S5/S5-nano; determinismo vem de
    `strict: true` em tools e `text.format` (json_schema).
 7. **`max_output_tokens`:** tokens de raciocínio contam; omitir ou usar >= 16K
