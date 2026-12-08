@@ -12,6 +12,7 @@
 import { mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { resolve as resolvePath } from 'node:path';
+import { parseDeclarativeHooks, type DeclarativeHookConfig } from './runtime/hooks.ts';
 import type {
   HarnessProfile,
   MaritacaModel,
@@ -33,6 +34,19 @@ export interface NinhoConfig {
   reasoningContext: ReasoningContext;
   trust: TrustMode;
   profile: HarnessProfile;
+  /**
+   * Seleção automática de perfil (`guided` para S5-nano/sabiazinho-4/sabia-4
+   * ou effort `none|minimal|low`; `freehand` para o resto). `true` quando o
+   * usuário NÃO especificou `--profile` explicitamente; `false` quando
+   * `--profile freehand|guided` foi dado (o valor explícito prevalece).
+   */
+  autoProfile: boolean;
+  /** Hooks determinísticos declarativos (`.ninho/config.json`). */
+  hooks: DeclarativeHookConfig[];
+  /** Roda o Verifier independente no fim de cada turno; falha continua o loop. */
+  verifyOnStop: boolean;
+  /** Máximo de vezes que um `on_stop: continue` é aceito antes de permitir a parada. */
+  maxStopRetries: number;
   /** Timeout padrão de shell em segundos (o modelo pode passar 1..86400). */
   defaultTimeoutS: number;
   /** Limite de caracteres da saída de shell antes de offload para disco. */
@@ -54,6 +68,10 @@ export const DEFAULT_CONFIG: NinhoConfig = {
   reasoningContext: 'all_turns',
   trust: 'ask',
   profile: 'freehand',
+  autoProfile: true,
+  hooks: [],
+  verifyOnStop: false,
+  maxStopRetries: 3,
   defaultTimeoutS: 120,
   maxOutputChars: 16000,
   sessionsDir: '.ninho/sessions',
@@ -73,6 +91,10 @@ export type ConfigFile = Partial<
     | 'reasoningContext'
     | 'trust'
     | 'profile'
+    | 'autoProfile'
+    | 'hooks'
+    | 'verifyOnStop'
+    | 'maxStopRetries'
     | 'defaultTimeoutS'
     | 'maxOutputChars'
     | 'sessionsDir'
@@ -134,6 +156,13 @@ export function parseConfigFile(raw: unknown): ConfigFile {
   if (trust !== undefined) out.trust = trust;
   const profile = pickEnum(obj['profile'], PROFILES);
   if (profile !== undefined) out.profile = profile;
+  if (typeof obj['autoProfile'] === 'boolean') out.autoProfile = obj['autoProfile'];
+  if (Array.isArray(obj['hooks'])) {
+    out.hooks = parseDeclarativeHooks(obj['hooks']).hooks;
+  }
+  if (typeof obj['verifyOnStop'] === 'boolean') out.verifyOnStop = obj['verifyOnStop'];
+  const maxStopRetries = pickInt(obj['maxStopRetries'], 0, 100);
+  if (maxStopRetries !== undefined) out.maxStopRetries = maxStopRetries;
   const timeout = pickInt(obj['defaultTimeoutS'] ?? obj['timeoutS'], 1, 86400);
   if (timeout !== undefined) out.defaultTimeoutS = timeout;
   const maxChars = pickInt(obj['maxOutputChars'], 1000, 10_000_000);
@@ -170,6 +199,18 @@ function envToConfig(env: NodeJS.ProcessEnv): ConfigFile {
   if (trust !== undefined) out.trust = trust;
   const profile = pickEnum(env['NINHO_PROFILE'], PROFILES);
   if (profile !== undefined) out.profile = profile;
+  const autoProfile = parseBoolEnv(env['NINHO_AUTO_PROFILE']);
+  if (autoProfile !== undefined) out.autoProfile = autoProfile;
+  const verifyOnStop = parseBoolEnv(env['NINHO_VERIFY'] ?? env['NINHO_VERIFY_ON_STOP']);
+  if (verifyOnStop !== undefined) out.verifyOnStop = verifyOnStop;
+  const maxStopRetriesEnv = pickInt(Number(env['NINHO_MAX_STOP_RETRIES']), 0, 100);
+  if (
+    maxStopRetriesEnv !== undefined &&
+    env['NINHO_MAX_STOP_RETRIES'] !== undefined &&
+    env['NINHO_MAX_STOP_RETRIES'] !== ''
+  ) {
+    out.maxStopRetries = maxStopRetriesEnv;
+  }
   const flexFallback = parseBoolEnv(env['NINHO_FLEX_FALLBACK']);
   if (flexFallback !== undefined) out.flexFallback = flexFallback;
   const flexRetries = pickInt(Number(env['NINHO_FLEX_MAX_RETRIES']), 0, 10);
@@ -220,9 +261,21 @@ export function loadConfig(options: LoadConfigOptions = {}): NinhoConfig {
     ...overrides,
   };
 
+  const explicitProfile = merged.profile !== undefined;
+  // `autoProfile` padrão: true quando NINGUÉM especificou um perfil; um
+  // perfil explícito (arquivo/env/CLI) desliga a seleção automática — exceto
+  // quando o próprio override reativa (`--profile auto`).
+  const autoProfile = explicitProfile
+    ? (overrides.autoProfile ?? false)
+    : (merged.autoProfile ?? true);
+
   return {
     ...DEFAULT_CONFIG,
     ...merged,
+    autoProfile,
+    hooks: merged.hooks ?? [],
+    verifyOnStop: merged.verifyOnStop ?? DEFAULT_CONFIG.verifyOnStop,
+    maxStopRetries: merged.maxStopRetries ?? DEFAULT_CONFIG.maxStopRetries,
     apiKey: merged.apiKey ?? '',
   };
 }

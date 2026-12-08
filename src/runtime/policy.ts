@@ -216,6 +216,11 @@ const LOW_SEGMENT_PATTERNS: readonly RegExp[] = [
   // Tools nativas da ponte: leitura/pesquisa (sem `--out` fora do workspace;
   // `ninho-image` NÃO entra — grava arquivo de imagem, risco `medium`).
   /^ninho-(?:search|ocr|data-ocean)\b/i,
+  // Subagentes: `ninho-verify` é avaliação read-only; `ninho-worker` delega
+  // subtarefa em sessão filha que herda a MESMA política de risco do pai
+  // (comandos do filho passam de novo por este classificador).
+  /^ninho-verify\b/i,
+  /^ninho-worker\b/i,
 ];
 
 /** `env` solto imprime todo o ambiente; `printenv` idem. */

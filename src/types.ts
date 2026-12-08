@@ -282,7 +282,7 @@ export interface ToolDefinition {
  */
 export type SessionEvent =
   | { type: 'session_start'; id: string; workspaceDir: string; model: MaritacaModel; profile: HarnessProfile; at: string }
-  | { type: 'config_changed'; changes: Partial<{ model: MaritacaModel; effort: ReasoningEffort; context: ReasoningContext; trust: TrustMode; tier: ServiceTier }>; at: string }
+  | { type: 'config_changed'; changes: Partial<{ model: MaritacaModel; effort: ReasoningEffort; context: ReasoningContext; trust: TrustMode; tier: ServiceTier; profile: HarnessProfile | 'auto' }>; at: string }
   | { type: 'turn_start'; turn: number; at: string }
   | { type: 'api_request'; model: MaritacaModel; effort: ReasoningEffort; inputItemCount: number; store: false; at: string }
   | { type: 'api_response'; usage: TokenUsage; outputItemCount: number; at: string }
@@ -292,6 +292,8 @@ export type SessionEvent =
   | { type: 'hand_execute'; callId: string; command: string; timeoutS: number; risk: RiskLevel; decision: PolicyDecision; at: string }
   | { type: 'hand_result'; callId: string; exitCode: number | null; timedOut: boolean; offloadedTo?: string; durationMs: number; at: string }
   | { type: 'tool_usage'; operation: string; model?: string; costBrl: number; usage?: TokenUsage; cached?: boolean; at: string }
+  | { type: 'compaction'; compactedCount: number; savedChars: number; at: string }
+  | { type: 'subagent'; role: 'worker' | 'verifier'; id: string; mode?: string; model: string; costBrl: number; passed?: boolean; at: string }
   | { type: 'turn_end'; turn: number; telemetry: TurnTelemetry; at: string }
   | { type: 'session_end'; reason: 'user' | 'crash' | 'complete'; at: string };
 

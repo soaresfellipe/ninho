@@ -14,7 +14,7 @@
  *  3. sem novos `function_call`s → turno encerra com texto final.
  */
 
-import { copyFileSync, existsSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { ensureSessionDir, resolveEffectiveModel, type NinhoConfig } from '../config.ts';
 import { BridgeServer, type BridgeToolUsageEvent } from '../hands/bridge-server.ts';
@@ -24,6 +24,7 @@ import type {
   ApprovalPromptFn,
   FunctionCallOutputItem,
   Hand,
+  HarnessProfile,
   MaritacaModel,
   ReasoningContext,
   ReasoningEffort,
@@ -43,6 +44,33 @@ import { SessionStore } from '../session/store.ts';
 import { Transcript } from '../session/transcript.ts';
 import { evaluatePolicy } from './policy.ts';
 import { freehandProfile } from './profiles/freehand.ts';
+import {
+  buildGuidedInstructions,
+  executeGuidedLocalTool,
+  guidedTools,
+  resolveEffectiveProfile,
+} from './profiles/guided.ts';
+import { compactTranscriptItems } from './compaction.ts';
+import {
+  HookRunner,
+  createDeclarativeHooksFromConfig,
+  extractTargetPath,
+  type Hook,
+} from './hooks.ts';
+import {
+  collectVerificationContext,
+  runVerifier,
+  runWorker,
+  runWorkersParallel,
+  type ParallelWorkerTask,
+  type ParallelWorkersResult,
+  type VerifierRunOptions,
+  type VerifierVerdict,
+  type WorkerMode,
+  type WorkerResult,
+  type WorkerSharedOptions,
+  type WorkerTaskOptions,
+} from './subagents.ts';
 import { clampTimeoutSeconds } from '../hands/interface.ts';
 
 export const DEFAULT_MAX_STEPS = 40;
@@ -70,6 +98,12 @@ export interface AgentSessionOptions {
   config: NinhoConfig;
   workspaceDir: string;
   sessionId: string;
+  /**
+   * Sobrescreve o diretório da sessão (usado pelos subagentes:
+   * `<parentSessionDir>/subagents/<workerId>`). Por padrão:
+   * `<workspace>/.ninho/sessions/<sessionId>`.
+   */
+  sessionDir?: string | undefined;
   client: MaritacaClient;
   hand: Hand;
   /** `false` em headless (`ninho run`): risco alto é negado direto. */
@@ -93,6 +127,8 @@ export interface AgentSessionOptions {
   brSp?: boolean | undefined;
   /** Trilha de auditoria BR-SP (caminho exibido no /status). */
   auditLogger?: BrSpAuditLogger | undefined;
+  /** Hooks programáticos extras (além dos declarativos em `config.hooks`). */
+  hooks?: readonly Hook[] | undefined;
 }
 
 export interface TurnResult {
@@ -109,6 +145,12 @@ export interface TurnResult {
   commandsExecuted: number;
   /** Comandos negados pela política neste turno. */
   commandsDenied: number;
+  /** Tools locais guided executadas (read_file/edit_file/search_files). */
+  toolsExecuted: number;
+  /** Packs ObservationPack criados por compactação neste turno. */
+  compactedOutputs: number;
+  /** Tentativas de parada (on_stop `continue`) consumidas neste turno. */
+  stopRetries: number;
 }
 
 interface ShellArgs {
@@ -237,18 +279,27 @@ export class AgentSession {
   private readonly brSp: boolean;
   private readonly auditLogger: BrSpAuditLogger | undefined;
   private bridge: BridgeServer | undefined;
+  private readonly hookRunner: HookRunner;
 
   private model: MaritacaModel;
   private effort: ReasoningEffort;
   private reasoningContext: ReasoningContext;
   private trust: TrustMode;
+  /** Override do usuário: um perfil explícito ou `'auto'`. */
+  private profileOverride: HarnessProfile | 'auto';
   private turnCount = 0;
+  private lastUserRequest = '';
 
   constructor(options: AgentSessionOptions) {
     this.config = options.config;
     this.workspaceDir = options.workspaceDir;
     this.sessionId = options.sessionId;
-    this.sessionDir = ensureSessionDir(options.workspaceDir, options.sessionId);
+    if (options.sessionDir !== undefined) {
+      mkdirSync(options.sessionDir, { recursive: true });
+      this.sessionDir = options.sessionDir;
+    } else {
+      this.sessionDir = ensureSessionDir(options.workspaceDir, options.sessionId);
+    }
     this.client = options.client;
     this.hand = options.hand;
     this.interactive = options.interactive;
@@ -269,11 +320,19 @@ export class AgentSession {
     this.effort = options.config.reasoningEffort;
     this.reasoningContext = options.config.reasoningContext;
     this.trust = options.config.trust;
+    this.profileOverride = options.config.autoProfile ? 'auto' : options.config.profile;
 
     this.vault = new ReasoningVault(this.sessionDir);
     this.store = new SessionStore(this.sessionDir);
     this.meter = new SessionMeter({ model: this.model });
     this.transcript = new Transcript(this.sessionDir, this.vault);
+
+    // Hooks: declarativos (config.hooks) + programáticos (options.hooks).
+    const declarative = createDeclarativeHooksFromConfig(this.config.hooks ?? [], {
+      workspaceDir: this.workspaceDir,
+      hand: this.hand,
+    });
+    this.hookRunner = new HookRunner([...declarative, ...(options.hooks ?? [])]);
 
     if (options.resume === true) {
       this.resumeFromDisk();
@@ -282,8 +341,56 @@ export class AgentSession {
     }
 
     if (this.nativeTools !== undefined && options.disableBridge !== true) {
+      const handlers = bridgeHandlersFromService(this.nativeTools);
+      // Rotas de subagentes: custos entram no medidor pai via spawnWorker/
+      // verifyResult (o resultado da ponte NÃO repassa custo — evita dupla
+      // contabilização no `emitUsage`).
+      handlers.worker = async (req) => {
+        const result = await this.spawnWorker({
+          task: req.task,
+          ...(req.workerId !== undefined ? { workerId: req.workerId } : {}),
+          ...(req.mode !== undefined ? { mode: req.mode } : {}),
+        });
+        return {
+          ok: true,
+          operation: 'worker',
+          model: result.model,
+          summary: result.text.length > 1200 ? `${result.text.slice(0, 1200)}\n… [truncado]` : result.text,
+          data: {
+            workerId: result.workerId,
+            mode: result.mode,
+            profile: result.profile,
+            steps: result.steps,
+            reasoningTrace: result.reasoningTrace,
+            sessionDir: result.sessionDir,
+            durationMs: result.durationMs,
+          },
+        };
+      };
+      handlers.verify = async (req) => {
+        const verdict = await this.verifyResult({
+          request: req.request,
+          ...(req.diff !== undefined ? { diff: req.diff } : {}),
+          ...(req.outputs !== undefined ? { outputs: req.outputs } : {}),
+          ...(req.workspaceSummary !== undefined ? { workspaceSummary: req.workspaceSummary } : {}),
+          ...(req.model !== undefined ? { model: req.model } : {}),
+        });
+        return {
+          ok: true,
+          operation: 'verify',
+          model: verdict.model,
+          summary: verdict.summary,
+          data: {
+            passed: verdict.passed,
+            score: verdict.score,
+            issues: verdict.issues,
+            suggestions: verdict.suggestions,
+            durationMs: verdict.durationMs,
+          },
+        };
+      };
       this.bridge = new BridgeServer({
-        handlers: bridgeHandlersFromService(this.nativeTools),
+        handlers,
         onToolUsage: (event) => this.recordBridgeUsage(event),
       });
       this.bridge.start();
@@ -294,7 +401,7 @@ export class AgentSession {
       id: this.sessionId,
       workspaceDir: this.workspaceDir,
       model: this.model,
-      profile: 'freehand',
+      profile: this.resolveProfile(),
     });
   }
 
@@ -334,6 +441,55 @@ export class AgentSession {
 
   get currentTrust(): TrustMode {
     return this.trust;
+  }
+
+  /** Override do perfil: `'auto'` ou o perfil fixado pelo usuário. */
+  get profileMode(): HarnessProfile | 'auto' {
+    return this.profileOverride;
+  }
+
+  /** Perfil EFETIVO deste momento (auto resolve por modelo/effort). */
+  get currentProfile(): HarnessProfile {
+    return this.resolveProfile();
+  }
+
+  /** Número de hooks ativos (declarativos + programáticos). */
+  get hooksCount(): number {
+    return this.hookRunner.size;
+  }
+
+  /** Verifier independente ligado no fim de cada turno (config.verifyOnStop). */
+  get verifyOnStopEnabled(): boolean {
+    return this.config.verifyOnStop;
+  }
+
+  /** Trilha de auditoria dos hooks (ordem de execução). */
+  getHookTrace() {
+    return this.hookRunner.getTrace();
+  }
+
+  /** Último pedido do usuário (usado pelo verifier `/verify` e verifyOnStop). */
+  get lastRequest(): string {
+    return this.lastUserRequest;
+  }
+
+  private resolveProfile(): HarnessProfile {
+    return resolveEffectiveProfile({
+      requestedProfile: this.profileOverride,
+      model: this.model,
+      reasoningEffort: this.effort,
+      autoProfile: this.profileOverride === 'auto',
+    });
+  }
+
+  /**
+   * Define o perfil: `'auto'` reativa a seleção por modelo/effort;
+   * `freehand`/`guided` fixa explicitamente. Afeta o PRÓXIMO turno.
+   */
+  setProfile(profile: HarnessProfile | 'auto'): void {
+    if (profile === this.profileOverride) return;
+    this.profileOverride = profile;
+    this.store.appendEvent({ type: 'config_changed', changes: { profile } });
   }
 
   /** Tier de serviço em uso (`standard` quando não configurado). */
@@ -438,13 +594,221 @@ export class AgentSession {
     return env;
   }
 
+  // -- Subagentes (worker + verifier) ---------------------------------------
+
+  /**
+   * Delega uma subtarefa a um worker isolado (`S5-nano` guided por padrão,
+   * `S5` flex com `mode: 'flex'`). O custo é acumulado no medidor DESTA
+   * sessão (operacão `worker`) e um evento `subagent` vai ao log.
+   */
+  async spawnWorker(
+    options: { task: string; workerId?: string | undefined; mode?: WorkerMode | undefined; client?: MaritacaClient | undefined; hand?: Hand | undefined },
+  ): Promise<WorkerResult> {
+    const shared: WorkerSharedOptions = {
+      parentSessionDir: this.sessionDir,
+      workspaceDir: this.workspaceDir,
+      apiKey: this.config.apiKey,
+      baseUrl: this.config.baseUrl,
+      brSp: this.brSp,
+      trustMode: this.trust,
+      interactive: this.interactive,
+      ...(this.auditLogger !== undefined ? { auditLogger: this.auditLogger } : {}),
+      ...(this.serviceTier !== undefined ? { serviceTier: this.serviceTier } : {}),
+      maxSteps: this.maxSteps,
+      config: this.config,
+      ...(options.client !== undefined ? { client: options.client } : {}),
+      ...(options.hand !== undefined ? { hand: options.hand } : {}),
+    };
+    const taskOptions: WorkerTaskOptions = {
+      ...shared,
+      task: options.task,
+      ...(options.workerId !== undefined ? { workerId: options.workerId } : {}),
+      ...(options.mode !== undefined ? { mode: options.mode } : {}),
+    };
+    const result = await runWorker(taskOptions);
+    const recorded = this.meter.recordToolCost({
+      operation: 'worker',
+      model: result.model,
+      usage: result.usage,
+      costBrl: result.costBrl,
+    });
+    this.store.appendEvent({
+      type: 'subagent',
+      role: 'worker',
+      id: result.workerId,
+      mode: result.mode,
+      model: result.model,
+      costBrl: recorded.costBrl,
+    });
+    this.store.appendEvent({
+      type: 'tool_usage',
+      operation: 'worker',
+      model: result.model,
+      costBrl: recorded.costBrl,
+      usage: result.usage,
+    });
+    return result;
+  }
+
+  /**
+   * Delega múltiplos workers independentes em paralelo; custos de todos os
+   * workers concluídos entram no medidor desta sessão.
+   */
+  async spawnWorkersParallel(
+    tasks: readonly ParallelWorkerTask[],
+    options: { client?: MaritacaClient | undefined; hand?: Hand | undefined } = {},
+  ): Promise<ParallelWorkersResult> {
+    const outcome = await runWorkersParallel(
+      tasks,
+      {
+        parentSessionDir: this.sessionDir,
+        workspaceDir: this.workspaceDir,
+        apiKey: this.config.apiKey,
+        baseUrl: this.config.baseUrl,
+        brSp: this.brSp,
+        trustMode: this.trust,
+        interactive: this.interactive,
+        ...(this.auditLogger !== undefined ? { auditLogger: this.auditLogger } : {}),
+        ...(this.serviceTier !== undefined ? { serviceTier: this.serviceTier } : {}),
+        maxSteps: this.maxSteps,
+        config: this.config,
+        ...(options.client !== undefined ? { client: options.client } : {}),
+        ...(options.hand !== undefined ? { hand: options.hand } : {}),
+      },
+    );
+    for (const item of outcome.results) {
+      if (!item.ok) continue;
+      this.store.appendEvent({
+        type: 'subagent',
+        role: 'worker',
+        id: item.result.workerId,
+        mode: item.result.mode,
+        model: item.result.model,
+        costBrl: item.result.costBrl,
+      });
+    }
+    if (outcome.totalCostBrl > 0) {
+      this.store.appendEvent({
+        type: 'tool_usage',
+        operation: 'workers_parallel',
+        costBrl: outcome.totalCostBrl,
+      });
+      this.meter.recordToolCost({ operation: 'workers_parallel', costBrl: outcome.totalCostBrl });
+    }
+    return outcome;
+  }
+
+  /**
+   * Roda o Verifier independente (contexto limpo) sobre a entrega atual.
+   * Sem `diff`, coleta `git diff` + `git status -s` do workspace via hand.
+   * Sem `outputs`, deriva evidência do próprio transcript (última mensagem
+   * do assistente + outputs recentes de tools). Custo acumulado no medidor
+   * desta sessão (operacão `verify`).
+   */
+  async verifyResult(options: {
+    request: string;
+    diff?: string | undefined;
+    outputs?: string | undefined;
+    workspaceSummary?: string | undefined;
+    model?: MaritacaModel | undefined;
+    serviceTier?: ServiceTier | undefined;
+    client?: MaritacaClient | undefined;
+  }): Promise<VerifierVerdict> {
+    let diff = options.diff;
+    let status: string | undefined;
+    if (diff === undefined) {
+      const collected = await collectVerificationContext(this.workspaceDir, this.hand);
+      diff = collected.diff;
+      status = collected.status;
+    }
+    let outputs = options.outputs;
+    if (outputs === undefined) {
+      outputs = this.recentEvidenceForVerifier();
+    }
+    const verifierOptions: VerifierRunOptions = {
+      request: options.request,
+      ...(diff !== undefined ? { diff } : {}),
+      ...(status !== undefined && status.length > 0 ? { status } : {}),
+      ...(outputs !== undefined && outputs.length > 0 ? { outputs } : {}),
+      ...(options.workspaceSummary !== undefined ? { workspaceSummary: options.workspaceSummary } : {}),
+      ...(options.model !== undefined ? { model: options.model } : {}),
+      ...(options.serviceTier !== undefined ? { serviceTier: options.serviceTier } : {}),
+      ...(this.serviceTier !== undefined && options.serviceTier === undefined
+        ? { serviceTier: this.serviceTier }
+        : {}),
+      brSp: this.brSp,
+      apiKey: this.config.apiKey,
+      baseUrl: this.config.baseUrl,
+      ...(this.auditLogger !== undefined ? { auditLogger: this.auditLogger } : {}),
+      ...(options.client !== undefined ? { client: options.client } : {}),
+    };
+    const verdict = await runVerifier(verifierOptions);
+    const recorded = this.meter.recordToolCost({
+      operation: 'verify',
+      model: verdict.model,
+      ...(verdict.usage !== undefined ? { usage: verdict.usage } : {}),
+      costBrl: verdict.costBrl,
+    });
+    this.store.appendEvent({
+      type: 'subagent',
+      role: 'verifier',
+      id: `verify_${Date.now().toString(36)}`,
+      model: verdict.model,
+      costBrl: recorded.costBrl,
+      passed: verdict.passed,
+    });
+    this.store.appendEvent({
+      type: 'tool_usage',
+      operation: 'verify',
+      model: verdict.model,
+      costBrl: recorded.costBrl,
+      ...(verdict.usage !== undefined ? { usage: verdict.usage } : {}),
+    });
+    return verdict;
+  }
+
+  /**
+   * Evidência recente do transcript para o verifier (quando o chamador não
+   * passa `outputs`): última mensagem do assistente + outputs das últimas
+   * tools, limitados em caracteres. Nunca inclui raciocínio.
+   */
+  private recentEvidenceForVerifier(): string {
+    const parts: string[] = [];
+    let assistantText = '';
+    const toolOutputs: string[] = [];
+    const items = this.transcript.items;
+    for (let i = items.length - 1; i >= 0; i--) {
+      const item = items[i];
+      if (item === undefined) continue;
+      if (item.type === 'message' && item.role === 'assistant' && assistantText === '') {
+        const text = item.content
+          .map((part) => (part.type === 'output_text' ? part.text : ''))
+          .join('')
+          .trim();
+        if (text.length > 0) assistantText = text;
+        continue;
+      }
+      if (item.type === 'function_call_output' && toolOutputs.length < 3) {
+        toolOutputs.unshift(item.output);
+      }
+    }
+    if (assistantText.length > 0) parts.push(assistantText.slice(0, 1_000));
+    for (const output of toolOutputs) {
+      parts.push(output.length > 1_500 ? `${output.slice(0, 1_000)}\n…\n${output.slice(-400)}` : output);
+    }
+    return parts.join('\n---\n');
+  }
+
   // -- Turno ----------------------------------------------------------------
 
   /** Executa um turno completo com a mensagem do usuário. */
   async runTurn(userText: string): Promise<TurnResult> {
     this.turnCount += 1;
     const turn = this.turnCount;
+    this.lastUserRequest = userText;
     this.store.appendEvent({ type: 'turn_start', turn });
+
+    const profile = this.resolveProfile();
 
     // 1. Mensagem do usuário entra no canônico + projeção em disco.
     this.transcript.setCanonical([
@@ -453,15 +817,53 @@ export class AgentSession {
     ]);
     this.transcript.writeProjection();
 
-    const { instructions, tools } = freehandProfile(this.sessionDir);
+    // 1b. Hooks `pre_turn` (podem injetar mensagem e/ou pedir compactação).
+    const preTurn = await this.hookRunner.runPreTurn({
+      stage: 'pre_turn',
+      sessionId: this.sessionId,
+      workspaceDir: this.workspaceDir,
+      turn,
+      step: 0,
+      model: this.model,
+      profile,
+      itemCount: this.transcript.items.length,
+    });
+    if (preTurn.injectMessage !== undefined) {
+      this.transcript.setCanonical([
+        ...this.transcript.items,
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: preTurn.injectMessage }] },
+      ]);
+      this.transcript.writeProjection();
+    }
+
+    // Perfil efetivo: `guided` usa tools strict + prompt estruturado;
+    // `freehand` mantém o contrato original (única tool `shell`).
+    const { instructions, tools } =
+      profile === 'guided'
+        ? {
+            instructions: buildGuidedInstructions({
+              workspaceDir: this.workspaceDir,
+              platform: process.platform === 'win32' ? 'windows' : 'posix',
+              transcriptPath: this.transcript.path,
+              enableNativeTools: this.bridge !== undefined,
+            }),
+            tools: guidedTools(),
+          }
+        : freehandProfile(this.sessionDir);
+
     const stats = {
       steps: 0,
       transcriptEdits: 0,
       rollbacks: 0,
       commandsExecuted: 0,
       commandsDenied: 0,
+      toolsExecuted: 0,
+      compactedOutputs: 0,
+      stopRetries: 0,
     };
     let finalText = '';
+    let stopAttempt = 0;
+    let pendingCompact = preTurn.compact === true;
 
     for (let step = 1; step <= this.maxSteps; step++) {
       // 2a. Sincroniza edição do modelo no transcript.json.
@@ -493,6 +895,27 @@ export class AgentSession {
         this.transcript.setCanonical([...this.transcript.items, feedback]);
         this.transcript.writeProjection();
         this.callbacks.onRollbackFeedback?.(detail);
+      }
+
+      // 2a-bis. Compactação reversível (ObservationPack): automática no modo
+      // `guided` (limiares de compaction.ts) ou sinalizada por hook pre_turn.
+      // NÃO toca em itens `reasoning` nem remove pares `call_id`.
+      if (profile === 'guided' || pendingCompact) {
+        pendingCompact = false;
+        const compaction = compactTranscriptItems({
+          items: this.transcript.items,
+          sessionDir: this.sessionDir,
+        });
+        if (compaction.compactedCount > 0) {
+          this.transcript.setCanonical(compaction.items);
+          this.transcript.writeProjection();
+          stats.compactedOutputs += compaction.compactedCount;
+          this.store.appendEvent({
+            type: 'compaction',
+            compactedCount: compaction.compactedCount,
+            savedChars: compaction.savedChars,
+          });
+        }
       }
 
       // 2b. Chamada streaming à API (store: false).
@@ -572,6 +995,26 @@ export class AgentSession {
         this.transcript.writeProjection();
       }
 
+      // Raciocínio aberto (S5-nano): o texto chega no item `reasoning`
+      // completo (`content[].type === 'reasoning_text'`) — a API Maritaca
+      // NUNCA emite `response.reasoning_text.delta` (verificado contra a
+      // API real); reenviamos o texto aos callbacks para TUI/subagentes.
+      for (const item of outputItems) {
+        if (!isRecord(item) || item['type'] !== 'reasoning') continue;
+        const content = item['content'];
+        if (!Array.isArray(content)) continue;
+        for (const part of content) {
+          if (
+            isRecord(part) &&
+            part['type'] === 'reasoning_text' &&
+            typeof part['text'] === 'string' &&
+            part['text'].length > 0
+          ) {
+            this.callbacks.onReasoningTextDelta?.(part['text']);
+          }
+        }
+      }
+
       const calls = outputItems.filter(
         (item): item is { type: 'function_call'; call_id: string; name: string; arguments: string } =>
           isRecord(item) && item['type'] === 'function_call',
@@ -581,12 +1024,58 @@ export class AgentSession {
       if (text.length > 0) finalText = text;
 
       if (calls.length === 0) {
-        // 2e. Sem tools: turno encerra.
+        // 2e. Sem tools: estágio `on_stop` (hooks + verifier opcional).
+        const stop = await this.hookRunner.runOnStop({
+          stage: 'on_stop',
+          sessionId: this.sessionId,
+          workspaceDir: this.workspaceDir,
+          turn,
+          step,
+          finalText,
+          stopAttempt,
+          maxStopRetries: this.config.maxStopRetries,
+        });
+        let feedback = stop.action === 'continue' ? (stop.feedback ?? '') : '';
+        if (feedback === '' && this.config.verifyOnStop && stopAttempt < this.config.maxStopRetries) {
+          // Verifier independente (contexto limpo) sobre a entrega atual.
+          try {
+            const verdict = await this.verifyResult({ request: this.lastUserRequest, outputs: finalText });
+            if (!verdict.passed) {
+              const issues = verdict.issues
+                .map((issue) => `- [${issue.severity}] ${issue.file !== undefined ? `${issue.file}: ` : ''}${issue.detail}`)
+                .join('\n');
+              feedback =
+                `[ninho] Verifier independente REPROVOU a entrega (score ${verdict.score}/10).\n` +
+                `${verdict.summary}\n` +
+                `${issues.length > 0 ? `Problemas:\n${issues}\n` : ''}` +
+                `Corrija os problemas apontados e finalize novamente.`;
+            }
+          } catch {
+            // Falha do verifier não derruba o turno (fail-open para o agente).
+            this.store.appendEvent({
+              type: 'subagent',
+              role: 'verifier',
+              id: `verify_err_${Date.now().toString(36)}`,
+              model: this.model,
+              costBrl: 0,
+            });
+          }
+        }
+        if (feedback.length > 0) {
+          stopAttempt += 1;
+          stats.stopRetries += 1;
+          this.transcript.setCanonical([
+            ...this.transcript.items,
+            { type: 'message', role: 'user', content: [{ type: 'input_text', text: feedback }] },
+          ]);
+          this.transcript.writeProjection();
+          continue; // próximo passo: o modelo vê o feedback e corrige
+        }
         return this.finishTurn(turn, telemetry, finalText, stats);
       }
 
       for (const call of calls) {
-        const output = await this.executeFunctionCall(call, stats);
+        const output = await this.executeFunctionCall(call, stats, { turn, step });
         // appendItems (sem writeProjection): o modelo pode ter editado o
         // transcript.json durante a execução do comando — o tail pendente é
         // mesclado com a edição dele no próximo syncBeforeTurn.
@@ -618,6 +1107,9 @@ export class AgentSession {
       rollbacks: number;
       commandsExecuted: number;
       commandsDenied: number;
+      toolsExecuted: number;
+      compactedOutputs: number;
+      stopRetries: number;
     },
   ): TurnResult {
     // Descarrega o tail pendente no transcript.json em disco.
@@ -628,79 +1120,176 @@ export class AgentSession {
     return { finalText, telemetry, meterLine, ...stats };
   }
 
-  /** Executa um `function_call` (política → hand → output com medidor). */
+  /**
+   * Executa um `function_call`: hooks `pre_tool` → execução → hooks
+   * `post_tool`. No perfil guided, `read_file`/`edit_file`/`search_files`
+   * rodam localmente (sandbox do workspace) e `shell` segue pela `Hand`
+   * com `evaluatePolicy` (risco/aprovação/timeout de árvore).
+   */
   private async executeFunctionCall(
     call: { type: 'function_call'; call_id: string; name: string; arguments: string },
-    stats: { commandsExecuted: number; commandsDenied: number },
+    stats: {
+      commandsExecuted: number;
+      commandsDenied: number;
+      toolsExecuted: number;
+    },
+    context: { turn: number; step: number },
   ): Promise<string> {
-    if (call.name !== 'shell') {
+    const GUIDED_LOCAL_TOOLS: ReadonlySet<string> = new Set(['read_file', 'edit_file', 'search_files']);
+
+    // 1. Parse dos argumentos (por tipo de tool).
+    let args: Record<string, unknown> = {};
+    let parseError: string | undefined;
+    if (call.name === 'shell') {
+      const parsed = parseShellArgs(call.arguments);
+      if (!parsed.ok) {
+        parseError = parsed.error;
+      } else {
+        args = {
+          command: parsed.args.command,
+          ...(parsed.args.timeout_s !== undefined ? { timeout_s: parsed.args.timeout_s } : {}),
+        };
+      }
+    } else if (GUIDED_LOCAL_TOOLS.has(call.name)) {
+      try {
+        const raw: unknown = JSON.parse(call.arguments);
+        if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
+          args = raw as Record<string, unknown>;
+        } else {
+          parseError = `Argumentos da tool ${call.name} devem ser um objeto JSON.`;
+        }
+      } catch (error) {
+        parseError = `Argumentos da tool ${call.name} não são JSON válido: ${
+          error instanceof Error ? error.message : String(error)
+        }`;
+      }
+    } else {
       stats.commandsDenied += 1;
       return JSON.stringify({
-        error: `Ferramenta desconhecida: ${call.name}. A única ferramenta disponível é 'shell'.`,
+        error: `Ferramenta desconhecida: ${call.name}. Ferramentas disponíveis: shell, read_file, edit_file, search_files.`,
       });
     }
-
-    const parsed = parseShellArgs(call.arguments);
-    if (!parsed.ok) {
-      return JSON.stringify({ error: parsed.error });
+    if (parseError !== undefined) {
+      return JSON.stringify({ error: parseError });
     }
-    const { command } = parsed.args;
-    const timeoutS = clampTimeoutSeconds(parsed.args.timeout_s, this.config.defaultTimeoutS);
 
-    const policy = await evaluatePolicy({
-      command,
+    // 2. Hooks `pre_tool`: podem permitir, negar (motivo vira output da tool)
+    // ou atualizar args — rodam ANTES de qualquer execução.
+    const pre = await this.hookRunner.runPreTool({
+      stage: 'pre_tool',
+      sessionId: this.sessionId,
       workspaceDir: this.workspaceDir,
-      trustMode: this.trust,
-      interactive: this.interactive,
-      approvalPrompt: this.approvalPrompt,
+      turn: context.turn,
+      step: context.step,
+      toolName: call.name,
+      args,
+      targetPath: extractTargetPath(args),
     });
-
-    this.store.appendEvent({
-      type: 'hand_execute',
-      callId: call.call_id,
-      command,
-      timeoutS,
-      risk: policy.risk,
-      decision: policy.decision,
-    });
-    this.callbacks.onToolCall?.({ command, timeoutS, risk: policy.risk, decision: policy.decision });
-
-    let body: string;
-    if (policy.decision !== 'allow') {
-      stats.commandsDenied += 1;
-      body = JSON.stringify({
-        blocked: true,
-        risk: policy.risk,
-        reasons: policy.reasons,
-        message:
-          policy.risk === 'high'
-            ? 'Comando de risco ALTO bloqueado pela política --trust ask. Proponha uma alternativa mais segura.'
-            : 'Comando negado pelo usuário.',
-      });
-    } else {
-      stats.commandsExecuted += 1;
-      const env = this.handEnv();
-      const result = await this.hand.execute(command, {
-        timeoutS,
-        cwd: this.workspaceDir,
-        onOutput: (chunk) => this.callbacks.onToolOutput?.(chunk),
-        ...(env !== undefined ? { env } : {}),
-      });
-      this.store.appendEvent({
-        type: 'hand_result',
-        callId: call.call_id,
-        exitCode: result.exitCode,
-        timedOut: result.timedOut,
-        durationMs: result.durationMs,
-        ...(result.offloadedTo !== undefined ? { offloadedTo: result.offloadedTo } : {}),
-      });
-      const exitNote = result.timedOut
-        ? `\n[ninho] TIMEOUT: processo encerrado após ${timeoutS}s (árvore de processos morta).`
-        : '';
-      body = `exit=${result.exitCode ?? 'null'}${exitNote}\n${result.output}`;
+    if (pre.action === 'deny') {
+      return `[ninho] bloqueado por hook pre_tool: ${pre.reason}\n${this.meter.formatStatusLine()}`;
     }
+    const effectiveArgs = pre.args;
+
+    // 3. Execução.
+    let body: string;
+    let ok = true;
+    let durationMs = 0;
+    if (call.name === 'shell') {
+      const command = typeof effectiveArgs['command'] === 'string' ? effectiveArgs['command'] : '';
+      if (command === '') {
+        return JSON.stringify({ error: "Campo 'command' ausente nos argumentos da tool shell." });
+      }
+      const rawTimeout = effectiveArgs['timeout_s'];
+      const timeoutS = clampTimeoutSeconds(
+        typeof rawTimeout === 'number' ? rawTimeout : undefined,
+        this.config.defaultTimeoutS,
+      );
+
+      const policy = await evaluatePolicy({
+        command,
+        workspaceDir: this.workspaceDir,
+        trustMode: this.trust,
+        interactive: this.interactive,
+        approvalPrompt: this.approvalPrompt,
+      });
+
+      this.store.appendEvent({
+        type: 'hand_execute',
+        callId: call.call_id,
+        command,
+        timeoutS,
+        risk: policy.risk,
+        decision: policy.decision,
+      });
+      this.callbacks.onToolCall?.({ command, timeoutS, risk: policy.risk, decision: policy.decision });
+
+      if (policy.decision !== 'allow') {
+        stats.commandsDenied += 1;
+        body = JSON.stringify({
+          blocked: true,
+          risk: policy.risk,
+          reasons: policy.reasons,
+          message:
+            policy.risk === 'high'
+              ? 'Comando de risco ALTO bloqueado pela política --trust ask. Proponha uma alternativa mais segura.'
+              : 'Comando negado pelo usuário.',
+        });
+      } else {
+        stats.commandsExecuted += 1;
+        const env = this.handEnv();
+        const result = await this.hand.execute(command, {
+          timeoutS,
+          cwd: this.workspaceDir,
+          onOutput: (chunk) => this.callbacks.onToolOutput?.(chunk),
+          ...(env !== undefined ? { env } : {}),
+        });
+        durationMs = result.durationMs;
+        this.store.appendEvent({
+          type: 'hand_result',
+          callId: call.call_id,
+          exitCode: result.exitCode,
+          timedOut: result.timedOut,
+          durationMs: result.durationMs,
+          ...(result.offloadedTo !== undefined ? { offloadedTo: result.offloadedTo } : {}),
+        });
+        const exitNote = result.timedOut
+          ? `\n[ninho] TIMEOUT: processo encerrado após ${timeoutS}s (árvore de processos morta).`
+          : '';
+        ok = !result.timedOut && result.exitCode === 0;
+        body = `exit=${result.exitCode ?? 'null'}${exitNote}\n${result.output}`;
+      }
+    } else {
+      // Tool local guided (read_file/edit_file/search_files) — sandbox do
+      // workspace embutida em executeGuidedLocalTool.
+      stats.toolsExecuted += 1;
+      const toolStart = Date.now();
+      const result = executeGuidedLocalTool({
+        name: call.name,
+        args: effectiveArgs,
+        workspaceDir: this.workspaceDir,
+        sessionDir: this.sessionDir,
+      });
+      durationMs = Date.now() - toolStart;
+      ok = result.ok;
+      body = result.output;
+    }
+
+    // 4. Hooks `post_tool`: podem substituir/anexar saída.
+    const post = await this.hookRunner.runPostTool({
+      stage: 'post_tool',
+      sessionId: this.sessionId,
+      workspaceDir: this.workspaceDir,
+      turn: context.turn,
+      step: context.step,
+      toolName: call.name,
+      args: effectiveArgs,
+      targetPath: extractTargetPath(effectiveArgs),
+      output: body,
+      ok,
+      durationMs,
+    });
 
     // Medidor anexado ao output: o modelo vê contexto/cache/custo a cada passo.
-    return `${body}\n${this.meter.formatStatusLine()}`;
+    return `${post.output}\n${this.meter.formatStatusLine()}`;
   }
 }

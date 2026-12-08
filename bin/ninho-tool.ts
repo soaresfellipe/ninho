@@ -37,13 +37,15 @@ function formatBrl(value: number | undefined): string {
 // Parser de argumentos
 // ---------------------------------------------------------------------------
 
-type Subcommand = 'search' | 'data-ocean' | 'ocr' | 'image';
+type Subcommand = 'search' | 'data-ocean' | 'ocr' | 'image' | 'worker' | 'verify';
 
 const HELP: Record<Subcommand, string> = {
   search: `uso: ninho-search "<query>" [--allow d1,d2] [--block d3] [--model S5|S5-nano] [--out file.json] [--json]`,
   'data-ocean': `uso: ninho-data-ocean "<pergunta>" [--out arquivo.md] [--model sabia-4-thinking] [--json]`,
   ocr: `uso: ninho-ocr <caminho> [--effort medium|advanced] [--force] [--json]`,
   image: `uso: ninho-image "<prompt>" [--ref img1.png] [--ref img2.png] [--out saida.png] [--model S5|S5-nano] [--json]`,
+  worker: `uso: ninho-worker "<tarefa>" [--mode nano|flex] [--id w1] [--json]`,
+  verify: `uso: ninho-verify "<pedido>" [--outputs <texto>] [--model S5] [--json]`,
 };
 
 interface ParsedInvocation {
@@ -55,8 +57,8 @@ interface ParsedInvocation {
 }
 
 function parseArgs(argv: readonly string[]): ParsedInvocation {
-  const known = new Set(['--allow', '--block', '--model', '--out', '--effort', '--ref', '--force', '--json', '--help', '-h']);
-  const valueFlags = new Set(['--allow', '--block', '--model', '--out', '--effort', '--ref']);
+  const known = new Set(['--allow', '--block', '--model', '--out', '--effort', '--ref', '--force', '--json', '--help', '-h', '--mode', '--id', '--outputs']);
+  const valueFlags = new Set(['--allow', '--block', '--model', '--out', '--effort', '--ref', '--mode', '--id', '--outputs']);
 
   const subcommand = argv[0];
   if (subcommand === undefined) {
@@ -187,6 +189,31 @@ function buildImage(parsed: ParsedInvocation): { endpoint: string; body: BridgeI
   return { endpoint: '/image', body };
 }
 
+function buildWorker(parsed: ParsedInvocation): { endpoint: string; body: BridgeWorkerRequest } {
+  const task = requirePositional(parsed.positionals, 0, 'a tarefa entre aspas');
+  const body: BridgeWorkerRequest = { task };
+  const mode = requireFlagValue(parsed.flags, '--mode');
+  if (mode !== undefined) {
+    if (mode !== 'nano' && mode !== 'flex') {
+      fail(`--mode deve ser "nano" ou "flex" (recebido: "${mode}")`, EXIT_USAGE);
+    }
+    body.mode = mode;
+  }
+  const id = requireFlagValue(parsed.flags, '--id');
+  if (id !== undefined) body.workerId = id;
+  return { endpoint: '/worker', body };
+}
+
+function buildVerify(parsed: ParsedInvocation): { endpoint: string; body: BridgeVerifyRequest } {
+  const request = requirePositional(parsed.positionals, 0, 'o pedido original entre aspas');
+  const body: BridgeVerifyRequest = { request };
+  const outputs = requireFlagValue(parsed.flags, '--outputs');
+  if (outputs !== undefined) body.outputs = outputs;
+  const model = requireFlagValue(parsed.flags, '--model');
+  if (model !== undefined) body.model = model;
+  return { endpoint: '/verify', body };
+}
+
 // ---------------------------------------------------------------------------
 // Saída humana
 // ---------------------------------------------------------------------------
@@ -196,6 +223,8 @@ const LABELS: Record<BridgeToolResult['operation'], string> = {
   data_ocean: 'data ocean',
   ocr: 'ocr',
   image: 'geração de imagem',
+  worker: 'worker (subagente)',
+  verify: 'verifier independente',
 };
 
 function printHuman(result: BridgeToolResult, subcommand: Subcommand): void {
@@ -273,7 +302,11 @@ async function main(): Promise<void> {
         ? buildDataOcean(parsed)
         : parsed.subcommand === 'ocr'
           ? buildOcr(parsed)
-          : buildImage(parsed);
+          : parsed.subcommand === 'worker'
+            ? buildWorker(parsed)
+            : parsed.subcommand === 'verify'
+              ? buildVerify(parsed)
+              : buildImage(parsed);
 
   const result = await callBridge(built.endpoint, built.body);
 

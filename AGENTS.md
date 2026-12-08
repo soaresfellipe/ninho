@@ -68,6 +68,14 @@ Base URL: `https://chat.maritaca.ai/api` (Responses API, `POST /v1/responses`).
    `null`** (não ausentes) quando nenhuma ferramenta server-side/extração OCR
    rodou (verificado contra a API real): tratar `null` como custo zero
    (`calculateCostBrl` é defensivo; nunca propagar o objeto cru).
+13. **Raciocínio aberto do `S5-nano` NUNCA chega como evento
+   `response.reasoning_text.delta`** (verificado contra a API real): o texto
+   vive no item `reasoning` completo (`content[].type === 'reasoning_text'`,
+   `encrypted_content: null`) e, em streaming, só flui como
+   `response.reasoning_summary_text.delta` quando `reasoning.summary` está
+   definido. Capturar o texto aberto SEMPRE do item `reasoning` completo;
+   itens `reasoning` do nano NÃO são reenviados na entrada (sem
+   `encrypted_content`, o loop já os descarta do canônico).
 
 ## Segurança
 

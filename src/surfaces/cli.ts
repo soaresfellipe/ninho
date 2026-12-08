@@ -6,8 +6,9 @@
  *   ninho run "<prompt>"     → modo headless (risco alto negado sob --trust ask)
  *   ninho doctor             → diagnóstico de ambiente (nunca imprime a chave)
  *
- * Flags: --model --effort --context --trust <ask|full> --br-sp --flex
- *        --no-flex-fallback --session <id> --cwd <dir> --max-steps <n> --json
+ * Flags: --model --effort --context --trust <ask|full> --profile <auto|freehand|guided>
+ *        --verify --br-sp --flex --no-flex-fallback --session <id> --cwd <dir>
+ *        --max-steps <n> --json
  */
 
 import { createInterface } from 'node:readline/promises';
@@ -47,6 +48,9 @@ Flags:
   --effort <nível>      esforço de raciocínio (none|minimal|low|medium|high|xhigh|max)
   --context <modo>      raciocínio no contexto (all_turns|current_turn)
   --trust <modo>        ask (padrão: confirma risco alto) | full
+  --profile <modo>      auto (padrão: guided p/ S5-nano, freehand p/ S5) |
+                        freehand | guided
+  --verify               roda o Verifier independente no fim de cada turno
   --br-sp               usa a variante -br-sp (+30%, inferência no Brasil,
                         trilha de auditoria audit-br-sp.jsonl)
   --flex                service_tier flex (-50%, pode enfileirar)
@@ -56,7 +60,7 @@ Flags:
   --max-steps <n>       limite de passos por turno (padrão: ${DEFAULT_MAX_STEPS})
   --json                (run) saída final em JSON
 
-No REPL: /effort /model /context /trust /status /help /exit (/quit)`;
+No REPL: /effort /model /context /trust /profile /verify /status /help /exit (/quit)`;
 
 export class CliUsageError extends Error {
   constructor(message: string) {
@@ -72,6 +76,10 @@ export interface ParsedCli {
   effort?: string | undefined;
   context?: string | undefined;
   trust?: string | undefined;
+  /** `auto`, `freehand` ou `guided` (flag `--profile`). */
+  profile?: string | undefined;
+  /** Flag `--verify`: Verifier independente no fim de cada turno. */
+  verify?: boolean | undefined;
   brSp?: boolean | undefined;
   flex?: boolean | undefined;
   /** `false` quando `--no-flex-fallback` (padrão: herda do config). */
@@ -107,6 +115,12 @@ export function parseCliArgs(argv: readonly string[]): ParsedCli {
         break;
       case '--trust':
         parsed.trust = value();
+        break;
+      case '--profile':
+        parsed.profile = value();
+        break;
+      case '--verify':
+        parsed.verify = true;
         break;
       case '--br-sp':
         parsed.brSp = true;
@@ -184,7 +198,9 @@ export const EFFORT_CHOICES: readonly ReasoningEffort[] = [
 export const CONTEXT_CHOICES: readonly ReasoningContext[] = ['all_turns', 'current_turn'];
 export const TRUST_CHOICES: readonly TrustMode[] = ['ask', 'full'];
 
-export const SLASH_COMMANDS = ['/effort', '/model', '/context', '/trust', '/status', '/help', '/exit', '/quit'];
+export const SLASH_COMMANDS = ['/effort', '/model', '/context', '/trust', '/profile', '/verify', '/status', '/help', '/exit', '/quit'];
+
+const PROFILE_CHOICES: readonly string[] = ['auto', 'freehand', 'guided'];
 
 /** Aplica um comando slash; `{ handled: false }` quando a linha é prompt normal. */
 export function applySlashCommand(
@@ -236,14 +252,45 @@ export function applySlashCommand(
       session.setTrust(arg as TrustMode);
       return { handled: true, output: `trust alterado para ${session.currentTrust}.` };
     }
+    case '/profile': {
+      if (arg === '') {
+        return {
+          handled: true,
+          output: `perfil atual: ${session.currentProfile}${session.profileMode === 'auto' ? ' (auto por modelo/effort)' : ` (fixado: ${session.profileMode})`}. Uso: /profile <auto|freehand|guided>`,
+        };
+      }
+      if (!PROFILE_CHOICES.includes(arg)) {
+        return { handled: true, output: `perfil inválido: ${arg}. Opções: ${PROFILE_CHOICES.join(', ')}` };
+      }
+      session.setProfile(arg as 'auto' | 'freehand' | 'guided');
+      return {
+        handled: true,
+        output: `perfil alterado para ${session.currentProfile}${session.profileMode === 'auto' ? ' (auto)' : ' (fixado)'}.`,
+      };
+    }
+    case '/verify': {
+      // Assíncrono: tratado pelo REPL (runChat) — só ecoa o uso aqui.
+      return {
+        handled: true,
+        output:
+          session.lastRequest.length === 0
+            ? 'Nada para verificar ainda: envie uma tarefa primeiro.'
+            : '__VERIFY__',
+      };
+    }
     case '/status': {
       const totals = session.meter.totals;
       const audit = session.auditLogPath;
+      const profileLabel =
+        session.profileMode === 'auto'
+          ? `${session.currentProfile} (auto)`
+          : `${session.currentProfile} (fixado)`;
       return {
         handled: true,
         output:
           `model=${session.currentModel} effort=${session.currentEffort} context=${session.currentContext} ` +
-          `trust=${session.currentTrust} tier=${session.currentServiceTier} ` +
+          `trust=${session.currentTrust} tier=${session.currentServiceTier} perfil=${profileLabel} ` +
+          `hooks=${session.hooksCount} verifyOnStop=${session.verifyOnStopEnabled ? 'sim' : 'não'} ` +
           `br-sp=${session.brSpEnabled ? `sim (auditoria: ${audit ?? '—'})` : 'não'} ` +
           `bridge=${session.bridgeActive ? 'ativa' : 'inativa'} ` +
           `turnos=${totals.turns} custo=R$ ${totals.costBrl.toFixed(4)} ` +
@@ -356,7 +403,18 @@ async function createSession(
     ...(parsed.context !== undefined ? { reasoningContext: parsed.context as ReasoningContext } : {}),
     ...(parsed.trust !== undefined ? { trust: parsed.trust as TrustMode } : {}),
     ...(parsed.flexFallback !== undefined ? { flexFallback: parsed.flexFallback } : {}),
+    ...(parsed.verify === true ? { verifyOnStop: true } : {}),
   };
+  if (parsed.profile !== undefined) {
+    if (parsed.profile === 'auto') {
+      overrides.autoProfile = true;
+    } else if (parsed.profile === 'freehand' || parsed.profile === 'guided') {
+      overrides.profile = parsed.profile;
+      overrides.autoProfile = false;
+    } else {
+      throw new CliUsageError(`--profile inválido: ${parsed.profile}. Opções: auto, freehand, guided.`);
+    }
+  }
   const config = loadConfig({ cwd, ...(deps.homeDir !== undefined ? { homeDir: deps.homeDir } : {}), ...(deps.env !== undefined ? { env: deps.env } : {}), overrides });
   const brSp = parsed.brSp === true;
   const model = String(resolveEffectiveModel(config.model, brSp));
@@ -458,7 +516,7 @@ async function runChat(parsed: ParsedCli, deps: RunCliDeps): Promise<number> {
   const session = await createSession(parsed, deps, approvalPrompt);
   write(
     out,
-    `ninho — sessão ${session.sessionId} (${session.currentModel}, effort ${session.currentEffort}, trust ${session.currentTrust})\n/effort /model /context /trust /status /help /exit — digite a tarefa e Enter.\n\n`,
+    `ninho — sessão ${session.sessionId} (${session.currentModel}, effort ${session.currentEffort}, trust ${session.currentTrust}, perfil ${session.profileMode === 'auto' ? `${session.currentProfile}/auto` : session.profileMode})\n/effort /model /context /trust /profile /verify /status /help /exit — digite a tarefa e Enter.\n\n`,
   );
 
   try {
@@ -469,6 +527,28 @@ async function runChat(parsed: ParsedCli, deps: RunCliDeps): Promise<number> {
       const slash = applySlashCommand(session, line);
       if (slash.handled) {
         if (slash.output === '__EXIT__') break;
+        if (slash.output === '__VERIFY__') {
+          const note = line.trim().slice('/verify'.length).trim();
+          write(out, `${DIM}[ninho] rodando verifier independente...${RESET}\n`);
+          try {
+            const verdict = await session.verifyResult({
+              request: session.lastRequest,
+              ...(note.length > 0 ? { workspaceSummary: note } : {}),
+            });
+            const issues = verdict.issues
+              .map((issue) => `- [${issue.severity}] ${issue.file !== undefined ? `${issue.file}: ` : ''}${issue.detail}`)
+              .join('\n');
+            write(
+              out,
+              `[ninho] verifier (${verdict.model}): ${verdict.passed ? 'APROVADO' : 'REPROVADO'} | score ${verdict.score}/10 | R$ ${verdict.costBrl.toFixed(4)}\n${verdict.summary}\n` +
+                `${issues.length > 0 ? `Problemas:\n${issues}\n` : ''}` +
+                `${verdict.suggestions.length > 0 ? `Sugestões:\n${verdict.suggestions.map((s) => `- ${s}`).join('\n')}\n` : ''}`,
+            );
+          } catch (error) {
+            write(out, `[ninho] verifier falhou: ${error instanceof Error ? error.message : String(error)}\n`);
+          }
+          continue;
+        }
         write(out, `${slash.output}\n`);
         continue;
       }
@@ -561,7 +641,7 @@ async function runDoctor(parsed: ParsedCli, deps: RunCliDeps): Promise<number> {
     model,
     effort: config.reasoningEffort,
     trust: config.trust,
-    profile: config.profile,
+    profile: config.autoProfile ? 'auto' : config.profile,
     brSp: parsed.brSp === true,
     serviceTier: parsed.flex === true ? 'flex' : 'standard',
     flexFallback: config.flexFallback,

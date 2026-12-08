@@ -21,7 +21,7 @@ import type { TokenUsage } from '../types.ts';
 // Contratos da ponte (wire format)
 // ---------------------------------------------------------------------------
 
-export type BridgeOperation = 'search' | 'data_ocean' | 'ocr' | 'image';
+export type BridgeOperation = 'search' | 'data_ocean' | 'ocr' | 'image' | 'worker' | 'verify';
 
 export interface BridgeSearchRequest {
   query: string;
@@ -53,6 +53,23 @@ export interface BridgeImageRequest {
   refs?: string[];
   /** Caminho absoluto de saída da imagem gerada. */
   out?: string;
+  model?: string;
+}
+
+/** Requisição da rota `POST /worker` (subagente isolado). */
+export interface BridgeWorkerRequest {
+  task: string;
+  workerId?: string;
+  mode?: 'nano' | 'flex';
+}
+
+/** Requisição da rota `POST /verify` (verifier independente). */
+export interface BridgeVerifyRequest {
+  request: string;
+  /** Omitido → o handler coleta `git diff`/`git status -s` do workspace. */
+  diff?: string;
+  outputs?: string;
+  workspaceSummary?: string;
   model?: string;
 }
 
@@ -91,6 +108,10 @@ export interface BridgeToolHandlers {
   dataOcean(req: BridgeDataOceanRequest): Promise<BridgeToolResult>;
   ocr(req: BridgeOcrRequest): Promise<BridgeToolResult>;
   imageGeneration(req: BridgeImageRequest): Promise<BridgeToolResult>;
+  /** Opcional: subagente worker (registrado pelo loop quando habilitado). */
+  worker?(req: BridgeWorkerRequest): Promise<BridgeToolResult>;
+  /** Opcional: verifier independente (registrado pelo loop quando habilitado). */
+  verify?(req: BridgeVerifyRequest): Promise<BridgeToolResult>;
 }
 
 export interface BridgeServerOptions {
@@ -184,8 +205,12 @@ export class BridgeServer {
         return this.run('ocr', request, (body) => this.validateOcr(body));
       case 'POST /image':
         return this.run('image', request, (body) => this.validateImage(body));
+      case 'POST /worker':
+        return this.run('worker', request, (body) => this.validateWorker(body));
+      case 'POST /verify':
+        return this.run('verify', request, (body) => this.validateVerify(body));
       default:
-        if (url.pathname === '/health' || url.pathname === '/search' || url.pathname === '/data-ocean' || url.pathname === '/ocr' || url.pathname === '/image') {
+        if (url.pathname === '/health' || url.pathname === '/search' || url.pathname === '/data-ocean' || url.pathname === '/ocr' || url.pathname === '/image' || url.pathname === '/worker' || url.pathname === '/verify') {
           return json(405, { ok: false, error: `método ${request.method} não suportado para ${url.pathname}` });
         }
         return json(404, { ok: false, error: `rota desconhecida: ${url.pathname}` });
@@ -228,6 +253,18 @@ export class BridgeServer {
         return this.handlers.ocr(req as BridgeOcrRequest);
       case 'image':
         return this.handlers.imageGeneration(req as BridgeImageRequest);
+      case 'worker': {
+        if (this.handlers.worker === undefined) {
+          return { ok: false, operation, error: 'handler worker não registrado nesta sessão' };
+        }
+        return this.handlers.worker(req as BridgeWorkerRequest);
+      }
+      case 'verify': {
+        if (this.handlers.verify === undefined) {
+          return { ok: false, operation, error: 'handler verify não registrado nesta sessão' };
+        }
+        return this.handlers.verify(req as BridgeVerifyRequest);
+      }
     }
   }
 
@@ -305,6 +342,30 @@ export class BridgeServer {
     }
     if (typeof obj['out'] === 'string') req.out = obj['out'];
     if (typeof obj['model'] === 'string') req.model = obj['model'];
+    return { req };
+  }
+
+  private validateWorker(body: unknown): { error: string } | { req: BridgeWorkerRequest } {
+    const obj = this.asObject(body);
+    if (obj === undefined || typeof obj['task'] !== 'string' || obj['task'].trim().length === 0) {
+      return { error: 'campo obrigatório ausente: task (string)' };
+    }
+    const req: BridgeWorkerRequest = { task: obj['task'] };
+    if (typeof obj['workerId'] === 'string' && obj['workerId'].length > 0) req.workerId = obj['workerId'];
+    if (obj['mode'] === 'nano' || obj['mode'] === 'flex') req.mode = obj['mode'];
+    return { req };
+  }
+
+  private validateVerify(body: unknown): { error: string } | { req: BridgeVerifyRequest } {
+    const obj = this.asObject(body);
+    if (obj === undefined || typeof obj['request'] !== 'string' || obj['request'].trim().length === 0) {
+      return { error: 'campo obrigatório ausente: request (string)' };
+    }
+    const req: BridgeVerifyRequest = { request: obj['request'] };
+    if (typeof obj['diff'] === 'string') req.diff = obj['diff'];
+    if (typeof obj['outputs'] === 'string') req.outputs = obj['outputs'];
+    if (typeof obj['workspaceSummary'] === 'string') req.workspaceSummary = obj['workspaceSummary'];
+    if (typeof obj['model'] === 'string' && obj['model'].length > 0) req.model = obj['model'];
     return { req };
   }
 }
