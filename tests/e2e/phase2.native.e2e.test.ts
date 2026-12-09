@@ -12,7 +12,7 @@
  *  (c) trilha de auditoria BR-SP escrita (audit-br-sp.jsonl) sem segredos.
  */
 
-import { describe, expect, test } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -53,11 +53,22 @@ function minimalPdf(lines: string[]): Buffer {
 }
 
 describe.skipIf(!RUN_E2E || !HAS_KEY)('Phase 2 E2E — superpoderes nativos (Maritaca real)', () => {
-  const workspace = mkdtempSync(join(tmpdir(), 'ninho-phase2-e2e-'));
-  const service = new NativeToolsService({
-    apiKey: process.env.MARITACA_API_KEY ?? '',
-    baseUrl: 'https://chat.maritaca.ai/api',
-    workspaceDir: workspace,
+  // O corpo do describe roda mesmo quando skipIf pula a suíte: setup e teardown
+  // vivem em hooks, para não criar workspace nem exigir a API key fora do E2E.
+  let workspace = '';
+  let service: NativeToolsService;
+
+  beforeAll(() => {
+    workspace = mkdtempSync(join(tmpdir(), 'ninho-phase2-e2e-'));
+    service = new NativeToolsService({
+      apiKey: process.env.MARITACA_API_KEY ?? '',
+      baseUrl: 'https://chat.maritaca.ai/api',
+      workspaceDir: workspace,
+    });
+  });
+
+  afterAll(() => {
+    rmSync(workspace, { recursive: true, force: true });
   });
 
   test('(a) OCR real de PDF + cache SHA-256 (2ª chamada sem API)', async () => {
@@ -129,9 +140,4 @@ describe.skipIf(!RUN_E2E || !HAS_KEY)('Phase 2 E2E — superpoderes nativos (Mar
     expect(file).not.toContain(process.env.MARITACA_API_KEY ?? '___nunca___');
   }, 120_000);
 
-  // Limpeza: último teste da suíte (describe.skipIf não executa o corpo quando
-  // pulado, então o workspace só existe quando o E2E roda de verdade).
-  test('(d) limpeza do workspace temporário', () => {
-    rmSync(workspace, { recursive: true, force: true });
-  });
 });
