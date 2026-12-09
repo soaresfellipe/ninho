@@ -17,6 +17,7 @@ import {
   CLI_HELP,
   CliUsageError,
   parseCliArgs,
+  resolveSurfaceMaxSteps,
   runCli,
 } from '../../src/surfaces/cli.ts';
 import { DEFAULT_CONFIG } from '../../src/config.ts';
@@ -622,5 +623,87 @@ describe('runCli eval', () => {
       });
       expect(code).toBe(1);
     }
+  });
+});
+
+// -- default de maxSteps por superfície (Issue #3) ----------------------------
+
+describe('default de maxSteps por superfície (Issue #3)', () => {
+  test('resolveSurfaceMaxSteps: run headless = 200, chat/acp = 40, explícito sempre vence', () => {
+    expect(resolveSurfaceMaxSteps('run', undefined)).toBe(200);
+    expect(resolveSurfaceMaxSteps('chat', undefined)).toBe(40);
+    expect(resolveSurfaceMaxSteps('acp', undefined)).toBe(40);
+    // `--max-steps N` explícito vence em qualquer superfície.
+    expect(resolveSurfaceMaxSteps('run', 7)).toBe(7);
+    expect(resolveSurfaceMaxSteps('chat', 3)).toBe(3);
+  });
+
+  test('a ajuda documenta os dois defaults (40 no chat/acp, 200 no run)', () => {
+    expect(CLI_HELP).toContain('--max-steps <n>');
+    expect(CLI_HELP).toContain('40 no chat/acp');
+    expect(CLI_HELP).toContain('200 no run headless');
+  });
+
+  test('ninho run sem --max-steps consome o default de 200 passos', async () => {
+    const workspace = tempDir();
+    // Script infinito de tool calls: o turno só termina no corte de passos.
+    const fake = {
+      responses: {
+        create: async () => {
+          const item = { type: 'function_call', call_id: 'c', name: 'shell', arguments: '{"command":"passo"}' };
+          return (async function* () {
+            yield { type: 'response.output_item.done', item };
+            yield { type: 'response.completed', response: { output: [item], usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 0 }, output_tokens: 10, output_tokens_details: { reasoning_tokens: 5 }, total_tokens: 110 } } };
+          })();
+        },
+      },
+    } as unknown as OpenAI;
+    const outChunks: string[] = [];
+    const out = { write: (s: string) => { outChunks.push(s); return true; } } as unknown as NodeJS.WritableStream;
+    const code = await runCli(['run', 'tarefa long-horizon', '--json'], {
+      client: new MaritacaClient({ apiKey: 'k', baseUrl: 'https://chat.maritaca.ai/api', client: fake }),
+      hand: new NoopHand(),
+      env: {},
+      cwd: workspace,
+      homeDir: workspace,
+      out,
+      err: out,
+      interactive: false,
+    });
+    expect(code).toBe(0);
+    const json = JSON.parse(outChunks.at(-1)!) as { finalText: string; steps: number };
+    expect(json.steps).toBe(200);
+    expect(json.finalText).toContain('[ninho] Limite de 200 passos atingido');
+  });
+
+  test('ninho run respeita --max-steps explícito', async () => {
+    const workspace = tempDir();
+    const fake = {
+      responses: {
+        create: async () => {
+          const item = { type: 'function_call', call_id: 'c', name: 'shell', arguments: '{"command":"passo"}' };
+          return (async function* () {
+            yield { type: 'response.output_item.done', item };
+            yield { type: 'response.completed', response: { output: [item], usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 0 }, output_tokens: 10, output_tokens_details: { reasoning_tokens: 5 }, total_tokens: 110 } } };
+          })();
+        },
+      },
+    } as unknown as OpenAI;
+    const outChunks: string[] = [];
+    const out = { write: (s: string) => { outChunks.push(s); return true; } } as unknown as NodeJS.WritableStream;
+    const code = await runCli(['run', 'tarefa com limite', '--json', '--max-steps', '3'], {
+      client: new MaritacaClient({ apiKey: 'k', baseUrl: 'https://chat.maritaca.ai/api', client: fake }),
+      hand: new NoopHand(),
+      env: {},
+      cwd: workspace,
+      homeDir: workspace,
+      out,
+      err: out,
+      interactive: false,
+    });
+    expect(code).toBe(0);
+    const json = JSON.parse(outChunks.at(-1)!) as { finalText: string; steps: number };
+    expect(json.steps).toBe(3);
+    expect(json.finalText).toContain('[ninho] Limite de 3 passos atingido');
   });
 });

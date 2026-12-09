@@ -293,6 +293,7 @@ export type SessionEvent =
   | { type: 'hand_result'; callId: string; exitCode: number | null; timedOut: boolean; offloadedTo?: string; durationMs: number; at: string }
   | { type: 'tool_usage'; operation: string; model?: string; costBrl: number; usage?: TokenUsage; cached?: boolean; at: string }
   | { type: 'compaction'; compactedCount: number; savedChars: number; at: string }
+  | { type: 'budget_warning'; step: number; maxSteps: number; remaining: number; at: string }
   | { type: 'subagent'; role: 'worker' | 'verifier'; id: string; mode?: string; model: string; costBrl: number; passed?: boolean; at: string }
   | { type: 'turn_end'; turn: number; telemetry: TurnTelemetry; at: string }
   | { type: 'session_end'; reason: 'user' | 'crash' | 'complete'; at: string };

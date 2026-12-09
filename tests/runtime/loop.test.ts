@@ -14,6 +14,7 @@ import { createLocalHand } from '../../src/hands/index.ts';
 import { MaritacaClient } from '../../src/provider/maritaca.ts';
 import {
   AgentSession,
+  budgetWarningForStep,
   formatFirstTurnUserMessage,
   stripSessionContextHeader,
   type AgentSessionOptions,
@@ -544,5 +545,118 @@ describe('AgentSession — invariantes de KV-cache (P0/P1)', () => {
     await sessionNano.runTurn('teste guided nano');
     expect((capturedNano[0]!.params as Record<string, unknown>)['parallel_tool_calls']).toBeUndefined();
     await sessionNano.dispose();
+  });
+});
+
+// ---------------------------------------------------------------------------
+
+describe('Aviso proativo de orçamento restante (Issue #3)', () => {
+  interface WarningMsg {
+    type: string;
+    role?: string;
+    content?: Array<{ text?: string }>;
+  }
+
+  /** Última mensagem `user` do input capturado (o aviso entra no tail). */
+  function lastUserText(call: CapturedCall): string {
+    const input = call.params.input as WarningMsg[];
+    const userMsgs = input.filter((i) => i.type === 'message' && i.role === 'user');
+    return userMsgs.at(-1)?.content?.[0]?.text ?? '';
+  }
+
+  function budgetEvents(session: AgentSession): Array<{ step: number; maxSteps: number; remaining: number }> {
+    return readEvents(session)
+      .filter((e): e is Extract<SessionEvent, { type: 'budget_warning' }> => e.type === 'budget_warning')
+      .map((e) => ({ step: e.step, maxSteps: e.maxSteps, remaining: e.remaining }));
+  }
+
+  test('helper puro: dispara ao cruzar ~80% e no último passo; nunca em maxSteps <= 1', () => {
+    expect(budgetWarningForStep(1, 1)).toBeUndefined();
+    expect(budgetWarningForStep(3, 10)).toBeUndefined();
+    // maxSteps=2..4: o limiar de 80% coincide com o último passo → só o aviso final.
+    expect(budgetWarningForStep(1, 4)).toBeUndefined();
+    expect(budgetWarningForStep(4, 4)).toContain('último passo (4 de 4)');
+    expect(budgetWarningForStep(2, 2)).toContain('último passo (2 de 2)');
+    // maxSteps=5: limiar em ceil(4) = 4 < 5 → aviso de 80% + aviso final.
+    expect(budgetWarningForStep(4, 5)).toContain('restam 1 de 5 passos');
+    expect(budgetWarningForStep(5, 5)).toContain('último passo (5 de 5)');
+    // Long-horizon: 80% de 200 = 160.
+    expect(budgetWarningForStep(160, 200)).toContain('restam 40 de 200 passos');
+    expect(budgetWarningForStep(200, 200)).toContain('último passo (200 de 200)');
+    expect(budgetWarningForStep(199, 200)).toBeUndefined();
+  });
+
+  test('loop injeta o aviso de 80% e o de último passo no transcript, com instructions idênticas (KV-cache)', async () => {
+    const toolScript: MockScript = {
+      output: [functionCallItem('c', { command: 'passo' })],
+      usage: { input: 100, output: 10 },
+    };
+    const { session, captured } = makeSession({
+      maxSteps: 5,
+      scripts: [toolScript, toolScript, toolScript, toolScript, toolScript],
+    });
+
+    const result = await session.runTurn('tarefa longa');
+
+    // 5 passos, todos com tool call → corte pelo limite.
+    expect(captured).toHaveLength(5);
+    expect(result.steps).toBe(5);
+    expect(result.finalText).toContain('[ninho] Limite de 5 passos atingido');
+
+    // Aviso de 80% no passo 4 (restam 1 de 5) e de último passo no 5.
+    expect(lastUserText(captured[3]!)).toContain('[ninho] Aviso de orçamento: restam 1 de 5 passos');
+    expect(lastUserText(captured[3]!)).toContain('finalize a implementação');
+    expect(lastUserText(captured[4]!)).toContain('último passo (5 de 5)');
+    for (const index of [0, 1, 2] as const) {
+      expect(lastUserText(captured[index]!)).not.toContain('Aviso de orçamento');
+    }
+
+    // Eventos de sessão registram os disparos com contagem correta.
+    expect(budgetEvents(session)).toEqual([
+      { step: 4, maxSteps: 5, remaining: 1 },
+      { step: 5, maxSteps: 5, remaining: 0 },
+    ]);
+
+    // Invariante do KV-cache: instructions 100% idênticas em TODOS os passos —
+    // o aviso entrou só no transcript (input), nunca em `instructions`.
+    const instructions = captured.map((c) => String((c.params as Record<string, unknown>)['instructions']));
+    expect(new Set(instructions).size).toBe(1);
+    for (const instruction of instructions) {
+      expect(instruction).not.toContain('Aviso de orçamento');
+    }
+  });
+
+  test('maxSteps pequeno (2): só o aviso de último passo; maxSteps 1: nenhum aviso', async () => {
+    const toolScript: MockScript = {
+      output: [functionCallItem('c', { command: 'passo' })],
+      usage: { input: 100, output: 10 },
+    };
+    const two = makeSession({ maxSteps: 2, scripts: [toolScript, toolScript] });
+    await two.session.runTurn('tarefa curta');
+    expect(lastUserText(two.captured[0]!)).not.toContain('Aviso de orçamento');
+    expect(lastUserText(two.captured[1]!)).toContain('último passo (2 de 2)');
+    expect(budgetEvents(two.session)).toEqual([{ step: 2, maxSteps: 2, remaining: 0 }]);
+
+    const one = makeSession({ maxSteps: 1, scripts: [toolScript] });
+    await one.session.runTurn('tarefa trivial');
+    expect(lastUserText(one.captured[0]!)).not.toContain('Aviso de orçamento');
+    expect(budgetEvents(one.session)).toEqual([]);
+  });
+
+  test('turno que termina antes do limiar não gera nenhum aviso', async () => {
+    const { session, captured } = makeSession({
+      maxSteps: 10,
+      scripts: [
+        { output: [functionCallItem('c1', { command: 'prep' })], usage: { input: 100, output: 10 } },
+        { output: [messageItem('pronto')], usage: { input: 120, output: 10 } },
+      ],
+    });
+    const result = await session.runTurn('tarefa rápida');
+    expect(result.steps).toBe(2);
+    expect(result.finalText).toBe('pronto');
+    expect(budgetEvents(session)).toEqual([]);
+    for (const call of captured) {
+      expect(lastUserText(call)).not.toContain('Aviso de orçamento');
+    }
   });
 });
