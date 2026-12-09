@@ -282,7 +282,7 @@ describe('Fase 3 — AgentSession guided (auto) + compactação + hooks', () => 
     // read_file sobre o caminho do pack devolve o JSON com o original (recuperação).
     const pointerPath = /salvo em (\S+)/.exec(packPointer ?? '')?.[1] ?? '';
     expect(pointerPath.length).toBeGreaterThan(0);
-    expect(existsSync(pointerPath.replaceAll('/', '\\'))).toBe(true);
+    expect(existsSync(pointerPath)).toBe(true);
 
     await session.dispose();
   });

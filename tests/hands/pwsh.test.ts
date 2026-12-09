@@ -13,7 +13,9 @@ async function poll(probe: () => Promise<boolean>, tries: number, delayMs: numbe
   return false;
 }
 
-describe('PwshHand (PowerShell 7 nativo no Windows)', () => {
+// A PwshHand é a hand nativa exclusiva do Windows (no POSIX o loop usa
+// BashHand): todo o bloco só tem significado com pwsh disponível.
+describe.skipIf(process.platform !== 'win32')('PwshHand (PowerShell 7 nativo no Windows)', () => {
   let tmp: string;
   let hand: PwshHand;
 

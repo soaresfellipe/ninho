@@ -427,7 +427,9 @@ describe('createAllowedDirsHook', () => {
     expect(result.action).toBe('deny');
   });
 
-  test('trata caminhos do Windows de forma case-insensitive', async () => {
+  // Comparação case-insensitive de drive-letter é um comportamento
+  // exclusivo de caminhos do Windows (`C:\Foo` ≡ `c:\foo`).
+  test.skipIf(process.platform !== 'win32')('trata caminhos do Windows de forma case-insensitive', async () => {
     const hook = createAllowedDirsHook({ allowedDirs: [path.join('C:', 'TMP', 'NINHO-WS', 'SRC')], workspaceDir: WS });
     const result = await hook.handle(
       preCtx({ args: {}, targetPath: path.join('c:', 'tmp', 'ninho-ws', 'Src', 'A.TS') }) as HookContext,
