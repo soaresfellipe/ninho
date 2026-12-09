@@ -174,6 +174,7 @@ function makeSession(overrides: {
   auditLogger?: BrSpAuditLogger;
   captured?: Array<Record<string, unknown>>;
   workspaceDir?: string;
+  hand?: AgentSessionOptions['hand'];
 }): AgentSession {
   const workspaceDir = overrides.workspaceDir ?? tempDir();
   const captured = overrides.captured ?? [];
@@ -194,7 +195,7 @@ function makeSession(overrides: {
       ...(overrides.auditLogger !== undefined ? { auditLogger: overrides.auditLogger } : {}),
       client: mockOpenAI(overrides.scripts, captured),
     }),
-    hand: createLocalHand({ workspaceDir, maxOutputChars: 40_000 }),
+    hand: overrides.hand ?? createLocalHand({ workspaceDir, maxOutputChars: 40_000 }),
     interactive: false,
     nativeTools: overrides.nativeTools,
     brSp: overrides.brSp,
@@ -275,43 +276,78 @@ describe('Fase 2 — integração AgentSession + BridgeServer + hand nativa', ()
     expect(session.bridgeActive).toBe(false);
   }, 60_000);
 
-  test('$env:MARITACA_API_KEY está vazio no shell enquanto a ponte funciona', async () => {
+  test('MARITACA_API_KEY está vazio no shell enquanto a ponte funciona', async () => {
     const workspace = tempDir();
     const pdfPath = join(workspace, 'doc.pdf');
     writeFileSync(pdfPath, 'conteúdo', 'utf8');
 
     const tools = new MockNativeTools();
     let shellOutput = '';
+
+    // Sentinela genérica de segredo no ambiente: `sanitizeEnv` a remove e
+    // nenhum perfil de shell a reexporta, então a sonda POSIX prova o caminho
+    // sanitize → spawn de ponta a ponta (no Windows a sonda é a própria
+    // `$env:MARITACA_API_KEY`).
+    process.env.NINHO_TEST_SECRET_TOKEN = 'sentinela-nunca-vaza';
+    const baseHand = createLocalHand({ workspaceDir: workspace, maxOutputChars: 40_000 });
+    let handedEnv: Record<string, string> | undefined;
+    const spyHand: AgentSessionOptions['hand'] = {
+      name: baseHand.name,
+      execute: (command, options) => {
+        handedEnv = options?.env;
+        return baseHand.execute(command, options);
+      },
+      dispose: () => baseHand.dispose(),
+    };
+
     const session = makeSession({
       workspaceDir: workspace,
       nativeTools: tools as unknown as NativeToolsService,
+      hand: spyHand,
       scripts: [
         {
           output: [
-            functionCallItem('c1', `Write-Output "KEY=[$env:MARITACA_API_KEY]"; ninho-ocr doc.pdf`),
+            functionCallItem(
+              'c1',
+              // Sintaxe nativa do shell da plataforma: `$env:` no pwsh,
+              // `$VAR` no bash.
+              process.platform === 'win32'
+                ? `Write-Output "KEY=[$env:MARITACA_API_KEY]"; ninho-ocr doc.pdf`
+                : `echo "KEY=[$NINHO_TEST_SECRET_TOKEN]"; ninho-ocr doc.pdf`,
+            ),
           ],
           usage: { input: 400, output: 30 },
         },
         { output: [messageItem('ok')] },
       ],
     });
-    // A sonda $env:MARITACA_API_KEY classifica HIGH pela política (referência
-    // a segredo) — sob `full` ela EXECUTA com risco registrado, provando que
-    // a variável não existe no subprocesso.
+    // A sonda de referência a segredo classifica HIGH pela política — sob
+    // `full` ela EXECUTA com risco registrado, provando que o segredo não
+    // existe no subprocesso.
     (session as unknown as { trust: TrustMode }).trust = 'full';
 
-    const events: string[] = [];
-    // Intercepta o output da hand via callback onToolOutput.
-    sessionWithOutput(session, (chunk) => events.push(chunk));
-    await session.runTurn('probe');
+    try {
+      const events: string[] = [];
+      // Intercepta o output da hand via callback onToolOutput.
+      sessionWithOutput(session, (chunk) => events.push(chunk));
+      await session.runTurn('probe');
 
-    // O output da sonda veio pelo onToolOutput (junta tudo).
-    shellOutput = events.join('');
-    expect(shellOutput).toContain('KEY=[]');
-    // A chamada pela ponte funcionou no MESMO ambiente sem a key.
-    expect(tools.ocrCalls.length).toBe(1);
-
-    await session.dispose();
+      // O output da sonda veio pelo onToolOutput (junta tudo).
+      shellOutput = events.join('');
+      // A sonda rodou no shell da plataforma com o segredo VAZIO.
+      expect(shellOutput).toContain('KEY=[]');
+      // O ambiente injetado pelo loop na hand NUNCA contém a chave da
+      // sessão (contrato cross-platform: perfis de login no POSIX podem
+      // reexportar segredos da máquina, o que está fora do controle do
+      // Ninho — o que o Ninho controla é o ambiente que ele entrega).
+      expect(handedEnv).toBeDefined();
+      expect('MARITACA_API_KEY' in (handedEnv ?? {})).toBe(false);
+      // A chamada pela ponte funcionou no MESMO ambiente sem a key.
+      expect(tools.ocrCalls.length).toBe(1);
+    } finally {
+      delete process.env.NINHO_TEST_SECRET_TOKEN;
+      await session.dispose();
+    }
   }, 60_000);
 
   test('--br-sp força modelo -br-sp no payload e escreve audit-br-sp.jsonl', async () => {

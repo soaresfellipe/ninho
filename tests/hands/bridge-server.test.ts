@@ -322,7 +322,9 @@ async function runPwsh(command: string, env: Record<string, string>, cwd: string
   return { code: await proc.exited, output: `${stdout}${stderr}` };
 }
 
-describe('E2E real (pwsh → bin/ninho-* → ponte)', () => {
+// O E2E executa binários via pwsh (hand nativa do Windows): no POSIX a
+// suíte é pulada para não depender de pwsh instalado.
+describe.skipIf(process.platform !== 'win32')('E2E real (pwsh → bin/ninho-* → ponte)', () => {
   let server: BridgeServer;
   let env: Record<string, string>;
   let tmp: string;

@@ -514,6 +514,50 @@ export function resolveVerifyOnStop(params: {
   return params.command === 'run' && params.effectiveProfile === 'guided';
 }
 
+/**
+ * Remove segredos (hoje, `MARITACA_API_KEY`) de mensagens de erro antes de
+ * qualquer emissão estruturada ou legível. NUNCA serializar a chave crua.
+ */
+function redactErrorMessage(message: string, env: NodeJS.ProcessEnv | undefined): string {
+  const raw = env ?? process.env;
+  let out = message;
+  for (const secret of [raw.MARITACA_API_KEY]) {
+    if (typeof secret === 'string' && secret.length > 0) {
+      out = out.split(secret).join('[REDACTED]');
+    }
+  }
+  return out;
+}
+
+/**
+ * Envelope JSON de erro para `ninho run --json`: mesmo formato do envelope de
+ * sucesso (sessionId/finalText/steps/usage/cost/meterLine), com `error` no
+ * lugar dos campos preenchidos. Emitido no stdout em TODOS os caminhos de
+ * erro quando `--json` está ativo; a mensagem legível segue no stderr.
+ */
+function writeRunJsonError(
+  out: NodeJS.WritableStream,
+  sessionId: string | null,
+  message: string,
+): void {
+  write(
+    out,
+    `${JSON.stringify(
+      {
+        sessionId,
+        finalText: null,
+        steps: 0,
+        usage: null,
+        cost: null,
+        meterLine: null,
+        error: message,
+      },
+      null,
+      2,
+    )}\n`,
+  );
+}
+
 /** Diretório `bin/` dos wrappers ninho-* (null quando não encontrado). */
 function pathToBridges(): string | null {
   const binDir = join(import.meta.dir, '..', '..', 'bin');
@@ -535,6 +579,10 @@ async function createSession(
   deps: RunCliDeps,
   approvalPrompt?: ApprovalPromptFn | undefined,
 ): Promise<AgentSession> {
+  // `--json`: o stdout carrega EXCLUSIVAMENTE o bloco JSON final (mesmo
+  // contrato do `ninho acp`); todo progresso vai ao stderr.
+  const jsonMode = parsed.json === true;
+  const progress = jsonMode ? (deps.err ?? process.stderr) : (deps.out ?? process.stdout);
   const cwd = resolve(deps.cwd ?? parsed.cwd ?? process.cwd());
   const verifyFlag: boolean | undefined =
     parsed.verify === true ? true : parsed.noVerify === true ? false : undefined;
@@ -640,9 +688,9 @@ async function createSession(
     ...(auditLogger !== undefined ? { auditLogger } : {}),
     brSp,
     callbacks: {
-      onTextDelta: (delta) => write(deps.out ?? process.stdout, delta),
+      onTextDelta: (delta) => write(progress, delta),
       onReasoningSummaryDelta: (delta) =>
-        write(deps.out ?? process.stdout, `${DIM}${delta}${RESET}`),
+        write(progress, `${DIM}${delta}${RESET}`),
       onToolCall: (info) => {
         if (info.decision === 'deny') {
           write(
@@ -650,11 +698,11 @@ async function createSession(
             `\n${CYAN}[ninho] bloqueado (${info.risk})${RESET}: ${info.command}\n`,
           );
         } else {
-          write(deps.out ?? process.stdout, `\n${CYAN}[ninho] $ ${info.command}${RESET}\n`);
+          write(progress, `\n${CYAN}[ninho] $ ${info.command}${RESET}\n`);
         }
       },
       onTurnEnd: (_telemetry, meterLine) => {
-        write(deps.out ?? process.stdout, `\n${meterLine}\n`);
+        write(progress, `\n${meterLine}\n`);
       },
     },
   });
@@ -732,7 +780,18 @@ async function runChat(parsed: ParsedCli, deps: RunCliDeps): Promise<number> {
 async function runHeadless(parsed: ParsedCli, deps: RunCliDeps): Promise<number> {
   const out = deps.out ?? process.stdout;
   const err = deps.err ?? process.stderr;
-  const session = await createSession(parsed, { ...deps, interactive: false });
+  let session: AgentSession;
+  try {
+    session = await createSession(parsed, { ...deps, interactive: false });
+  } catch (error) {
+    if (parsed.json === true) {
+      const safe = redactErrorMessage(error instanceof Error ? error.message : String(error), deps.env);
+      write(err, `[ninho] erro: ${safe}\n`);
+      writeRunJsonError(out, parsed.session ?? null, safe);
+      return 1;
+    }
+    throw error;
+  }
   const prompt = parsed.prompt ?? '';
 
   try {
@@ -767,7 +826,11 @@ async function runHeadless(parsed: ParsedCli, deps: RunCliDeps): Promise<number>
     await session.dispose();
     return 0;
   } catch (error) {
-    write(err, `[ninho] erro: ${error instanceof Error ? error.message : String(error)}\n`);
+    const safe = redactErrorMessage(error instanceof Error ? error.message : String(error), deps.env);
+    write(err, `[ninho] erro: ${safe}\n`);
+    if (parsed.json === true) {
+      writeRunJsonError(out, session.sessionId, safe);
+    }
     session.store.appendEvent({ type: 'session_end', reason: 'crash' });
     await session.dispose();
     return 1;
@@ -1023,6 +1086,12 @@ export async function runCli(argv: readonly string[], deps: RunCliDeps = {}): Pr
   } catch (error) {
     const message = error instanceof CliUsageError ? error.message : String(error);
     write(deps.err ?? process.stderr, `${message}\n`);
+    // `--json` presente no argv mas o parsing falhou: o comando é desconhecido,
+    // porém quem pediu JSON recebe um envelope parseável no stdout (uso/ajuda
+    // permanece legível no stderr).
+    if (error instanceof CliUsageError && error.message !== CLI_HELP && argv.includes('--json')) {
+      writeRunJsonError(deps.out ?? process.stdout, null, message);
+    }
     return error instanceof CliUsageError && error.message === CLI_HELP ? 0 : 2;
   }
 
@@ -1041,7 +1110,11 @@ export async function runCli(argv: readonly string[], deps: RunCliDeps = {}): Pr
         return await runChat(parsed, deps);
     }
   } catch (error) {
-    write(deps.err ?? process.stderr, `[ninho] erro fatal: ${error instanceof Error ? error.message : String(error)}\n`);
+    const safe = redactErrorMessage(error instanceof Error ? error.message : String(error), deps.env);
+    write(deps.err ?? process.stderr, `[ninho] erro fatal: ${safe}\n`);
+    if (parsed.json === true) {
+      writeRunJsonError(deps.out ?? process.stdout, parsed.session ?? null, safe);
+    }
     return 1;
   }
 }

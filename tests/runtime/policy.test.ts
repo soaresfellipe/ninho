@@ -55,7 +55,13 @@ describe('sanitizeEnv', () => {
     const clean = sanitizeEnv();
     expect('NINHO_TEST_SECRET_TOKEN' in clean).toBe(false);
     expect('PATH' in clean || 'Path' in clean).toBe(true);
-    expect('SystemRoot' in clean || 'SYSTEMROOT' in clean).toBe(true);
+    // Essenciais variam por plataforma: SystemRoot só existe no Windows;
+    // no POSIX, HOME é o equivalente de perfil.
+    if (process.platform === 'win32') {
+      expect('SystemRoot' in clean || 'SYSTEMROOT' in clean).toBe(true);
+    } else {
+      expect('HOME' in clean).toBe(true);
+    }
     delete process.env.NINHO_TEST_SECRET_TOKEN;
   });
 
