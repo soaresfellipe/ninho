@@ -1285,8 +1285,14 @@ export class AgentSession {
         let feedback = stop.action === 'continue' ? (stop.feedback ?? '') : '';
         if (feedback === '' && this.config.verifyOnStop && stopAttempt < this.config.maxStopRetries) {
           // Verifier independente (contexto limpo) sobre a entrega atual.
+          // Reusa o client da sessão (mesma key/base URL; nos testes, o mock
+          // injetado — nunca um client novo saindo para a rede).
           try {
-            const verdict = await this.verifyResult({ request: this.lastUserRequest, outputs: finalText });
+            const verdict = await this.verifyResult({
+              request: this.lastUserRequest,
+              outputs: finalText,
+              client: this.client,
+            });
             if (!verdict.passed) {
               const issues = verdict.issues
                 .map((issue) => `- [${issue.severity}] ${issue.file !== undefined ? `${issue.file}: ` : ''}${issue.detail}`)

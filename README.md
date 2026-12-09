@@ -209,7 +209,8 @@ ninho acp                    servidor ACP v1 sobre stdio JSON-RPC
 | `--context` | `all_turns` · `current_turn` | `all_turns` |
 | `--profile` | `auto` · `freehand` · `guided` | `auto` |
 | `--trust` | `ask` · `full` | `ask` |
-| `--verify` | roda o Verifier independente no fim de cada turno | desligado |
+| `--verify` | força o Verifier independente no fim de cada turno | desligado (ligado em `run` com perfil guided) |
+| `--no-verify` | desliga o Verifier mesmo em `run` com perfil guided | desligado |
 | `--br-sp` | modificador de residência: inferência 100% em SP (`+30%`, `store: false`, auditoria) | desligado |
 | `--flex` | `service_tier: flex` (-50%, com backoff exponencial + jitter) | desligado |
 | `--no-flex-fallback` | desativa a queda para o tier standard em `429` do Flex | fallback ativo |

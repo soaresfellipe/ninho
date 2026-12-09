@@ -231,6 +231,12 @@ Fluxo recomendado:
 2. Aplique o menor patch exato com \`edit_file\`.
 3. Valide no \`shell\` (testes, typecheck, build) e corrija qualquer falha antes de encerrar.${nativeTools}
 
+Checklist de encerramento — obrigatório ANTES de responder sem tool calls:
+1. Releia o pedido original requisito por requisito e confirme que TODOS foram implementados (não apenas o principal).
+2. Liste os casos de borda relevantes e verifique cada um explicitamente: entradas vazias/nulas/malformadas, valores nos limites, formatos alternativos, flags ou opções combinadas, erros esperados e compatibilidade com o comportamento existente.
+3. Prove no \`shell\`: rode a suíte de testes, typecheck ou build relevante e cubra os casos de borda listados (escreva testes novos quando a suíte não os alcançar).
+4. Se qualquer requisito estiver incompleto, qualquer caso de borda ficar sem verificação ou qualquer validação falhar, CONTINUE trabalhando com novas tool calls em vez de encerrar. Sobrar orçamento de passos NÃO é motivo para encerrar cedo: prefira verificar mais.
+
 Segurança e economia: respeite os limites do workspace, nunca exponha segredos, mantenha o início da conversa constante para preservar o cache de 90% e reporte o resultado de forma concisa com evidências (comandos rodados e saídas).`;
 }
 

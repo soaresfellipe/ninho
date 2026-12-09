@@ -320,6 +320,28 @@ export function loadConfig(options: LoadConfigOptions = {}): NinhoConfig {
   };
 }
 
+/**
+ * Valor de `verifyOnStop` definido EXPLICITAMENTE por `config.json` (global
+ * ou projeto) ou env (`NINHO_VERIFY`/`NINHO_VERIFY_ON_STOP`) — `undefined`
+ * quando ninguém configurou. Permite à camada de comando (`ninho run`) aplicar
+ * um padrão por perfil (Issue #4) sem sobrescrever uma escolha explícita do
+ * usuário. Não considera overrides de CLI (a flag `--verify`/`--no-verify`
+ * tem precedência própria e mais alta).
+ */
+export function explicitVerifyOnStop(
+  options: Pick<LoadConfigOptions, 'cwd' | 'homeDir' | 'env'> = {},
+): boolean | undefined {
+  const cwd = options.cwd ?? process.cwd();
+  const home = options.homeDir ?? homedir();
+  const env = options.env ?? process.env;
+  const merged: ConfigFile = {
+    ...readConfigFileIfExists(`${home}/.ninho/config.json`),
+    ...readConfigFileIfExists(`${cwd}/.ninho/config.json`),
+    ...envToConfig(env),
+  };
+  return merged.verifyOnStop;
+}
+
 /** Nome de chave `env`/`header` que carrega segredo (case-insensitive). */
 const SECRET_KEY_PATTERN =
   /(?:^|[_-])(?:api_?key|key|secret|token|passwd|password|pwd|private_?key|access_?key|client_?secret|credential|credentials|authorization|auth|cookie|session)(?:$|[_-])/i;
