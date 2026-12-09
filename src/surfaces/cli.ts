@@ -27,7 +27,7 @@ import { MaritacaClient } from '../provider/maritaca.ts';
 import { NativeToolsService } from '../provider/native-tools.ts';
 import { BrSpAuditLogger } from '../provider/audit.ts';
 import { createLocalHand } from '../hands/index.ts';
-import { AgentSession, DEFAULT_MAX_STEPS } from '../runtime/loop.ts';
+import { AgentSession, DEFAULT_MAX_STEPS, DEFAULT_HEADLESS_MAX_STEPS } from '../runtime/loop.ts';
 import { discoverSkills } from '../extensions/skills.ts';
 import { runAcpStdioServer } from './acp.ts';
 import {
@@ -74,7 +74,8 @@ Flags:
   --no-flex-fallback    desativa a queda para o tier standard em 429 do Flex
   --session <id>        id da sessão (retoma com o mesmo id)
   --cwd <dir>           diretório de trabalho do agente
-  --max-steps <n>       limite de passos por turno (padrão: ${DEFAULT_MAX_STEPS})
+  --max-steps <n>       limite de passos por turno (padrão: ${DEFAULT_MAX_STEPS} no chat/acp,
+                        ${DEFAULT_HEADLESS_MAX_STEPS} no run headless)
   --json                (run) saída final em JSON
 
 Flags do eval (ninho eval):
@@ -500,6 +501,18 @@ const DIM = '\u001b[2m';
 const RESET = '\u001b[0m';
 const CYAN = '\u001b[36m';
 
+/**
+ * Default de `maxSteps` por superfície (Issue #3): `ninho run` headless usa
+ * `DEFAULT_HEADLESS_MAX_STEPS` (200); chat interativo e ACP mantêm
+ * `DEFAULT_MAX_STEPS` (40). Um `--max-steps N` explícito sempre vence.
+ */
+export function resolveSurfaceMaxSteps(
+  command: ParsedCli['command'],
+  explicit: number | undefined,
+): number {
+  return explicit ?? (command === 'run' ? DEFAULT_HEADLESS_MAX_STEPS : DEFAULT_MAX_STEPS);
+}
+
 async function createSession(
   parsed: ParsedCli,
   deps: RunCliDeps,
@@ -581,7 +594,10 @@ async function createSession(
       }),
     interactive,
     approvalPrompt,
-    maxSteps: parsed.maxSteps,
+    // Default de `maxSteps` por superfície (Issue #3): `ninho run` headless
+    // usa 200 (tarefas long-horizon); chat interativo e ACP mantêm 40.
+    // `--max-steps N` explícito sempre vence.
+    maxSteps: resolveSurfaceMaxSteps(parsed.command, parsed.maxSteps),
     ...(serviceTier !== undefined ? { serviceTier } : {}),
     nativeTools,
     ...(auditLogger !== undefined ? { auditLogger } : {}),
