@@ -275,14 +275,18 @@ describe('runCli run (headless com mock injetado)', () => {
     });
 
     expect(code).toBe(0);
-    expect(errChunks.join('')).toBe('');
     expect(hand.commands).toEqual(['prepare']);
-    // O JSON final é a última escrita (streaming + meter line precedem).
-    const json = JSON.parse(outChunks.at(-1)!) as { finalText: string; meterLine: string; cost: { totalCost: number }; steps: number };
+    // Sob --json, o stdout inteiro é o bloco JSON final (parseável de uma vez);
+    // todo progresso (tool call + meter line) vai ao stderr.
+    const json = JSON.parse(outChunks.join('')) as { finalText: string; meterLine: string; cost: { totalCost: number }; steps: number };
     expect(json.finalText).toBe('feito');
     expect(json.steps).toBe(2);
     expect(json.cost.totalCost).toBeGreaterThan(0);
     expect(json.meterLine).toContain('[ninho] turno 2');
+    const progress = errChunks.join('');
+    expect(progress).toContain('[ninho] $');
+    expect(progress).toContain('[ninho] turno 2');
+    expect(progress).not.toContain('"finalText"');
   });
 
   test('erro da API → exit code 1', async () => {
@@ -308,6 +312,179 @@ describe('runCli run (headless com mock injetado)', () => {
     });
     expect(code).toBe(1);
     expect(errChunks.join('')).toContain('boom offline');
+  });
+});
+
+// -- run --json: stdout exclusivamente JSON -----------------------------------
+
+describe('runCli run --json (stdout exclusivamente JSON)', () => {
+  function buffers() {
+    const outChunks: string[] = [];
+    const out = { write: (s: string) => { outChunks.push(s); return true; } } as unknown as NodeJS.WritableStream;
+    const errChunks: string[] = [];
+    const err = { write: (s: string) => { errChunks.push(s); return true; } } as unknown as NodeJS.WritableStream;
+    return { outChunks, out, errChunks, err };
+  }
+
+  test('streaming de texto + reasoning summary + tool call + turn end: stdout 100% parseável, progresso no stderr', async () => {
+    const workspace = tempDir();
+    let call = 0;
+    const fake = {
+      responses: {
+        create: async () => {
+          call += 1;
+          if (call === 1) {
+            return (async function* () {
+              yield { type: 'response.output_text.delta', delta: 'vamos ' };
+              yield { type: 'response.reasoning_summary_text.delta', delta: 'planejando...' };
+              yield { type: 'response.output_item.done', item: { type: 'function_call', call_id: 'c1', name: 'shell', arguments: '{"command":"prepare","timeout_s":10}' } };
+              yield { type: 'response.completed', response: { output: [{ type: 'function_call', call_id: 'c1', name: 'shell', arguments: '{"command":"prepare","timeout_s":10}' }], usage: { input_tokens: 400, input_tokens_details: { cached_tokens: 0 }, output_tokens: 50, output_tokens_details: { reasoning_tokens: 25 }, total_tokens: 450 } } };
+            })();
+          }
+          return (async function* () {
+            yield { type: 'response.output_text.delta', delta: 'feito' };
+            yield { type: 'response.output_item.done', item: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'feito' }] } };
+            yield { type: 'response.completed', response: { output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'feito' }] }], usage: { input_tokens: 600, input_tokens_details: { cached_tokens: 500 }, output_tokens: 30, output_tokens_details: { reasoning_tokens: 10 }, total_tokens: 630 } } };
+          })();
+        },
+      },
+    } as unknown as OpenAI;
+
+    const { outChunks, out, errChunks, err } = buffers();
+    const code = await runCli(['run', 'prepare o projeto', '--json', '--session', 's_json_stream'], {
+      client: new MaritacaClient({ apiKey: 'k', baseUrl: 'https://chat.maritaca.ai/api', client: fake }),
+      hand: new NoopHand(),
+      env: {},
+      cwd: workspace,
+      homeDir: workspace,
+      out,
+      err,
+      interactive: false,
+    });
+
+    expect(code).toBe(0);
+    // O stdout INTEIRO (não só a última escrita) é um JSON válido, sem lixo
+    // de streaming, banners ou códigos ANSI.
+    const stdout = outChunks.join('');
+    const json = JSON.parse(stdout) as { sessionId: string; finalText: string; steps: number; meterLine: string };
+    expect(json.sessionId).toBe('s_json_stream');
+    expect(json.finalText).toBe('feito');
+    expect(json.steps).toBe(2);
+    expect(json.meterLine).toContain('[ninho] turno');
+    expect(stdout).not.toContain('\u001b[');
+    // Todo o progresso foi para o stderr.
+    const progress = errChunks.join('');
+    expect(progress).toContain('vamos ');
+    expect(progress).toContain('planejando...');
+    expect(progress).toContain('[ninho] $');
+    expect(progress).toContain('[ninho] turno');
+  });
+
+  test('exceção no meio do turno: envelope JSON com error no stdout, mensagem legível no stderr, exit 1 e sem vazar a API key', async () => {
+    const workspace = tempDir();
+    const fake = {
+      responses: {
+        create: async () => {
+          throw new Error('boom no meio do turno com chave sk-test-key-123');
+        },
+      },
+    } as unknown as OpenAI;
+
+    const { outChunks, out, errChunks, err } = buffers();
+    const code = await runCli(['run', 'tarefa que falha', '--json', '--session', 's_err_mid'], {
+      client: new MaritacaClient({ apiKey: 'sk-test-key-123', baseUrl: 'https://chat.maritaca.ai/api', client: fake }),
+      hand: new NoopHand(),
+      env: { MARITACA_API_KEY: 'sk-test-key-123' },
+      cwd: workspace,
+      homeDir: workspace,
+      out,
+      err,
+      interactive: false,
+    });
+
+    expect(code).toBe(1);
+    const json = JSON.parse(outChunks.join('')) as {
+      sessionId: string | null;
+      finalText: string | null;
+      steps: number;
+      usage: unknown;
+      cost: unknown;
+      meterLine: string | null;
+      error: string;
+    };
+    expect(json.sessionId).toBe('s_err_mid');
+    expect(json.finalText).toBeNull();
+    expect(json.steps).toBe(0);
+    expect(json.usage).toBeNull();
+    expect(json.cost).toBeNull();
+    expect(json.meterLine).toBeNull();
+    expect(json.error).toContain('boom no meio do turno');
+    expect(json.error).toContain('[REDACTED]');
+    expect(json.error).not.toContain('sk-test-key-123');
+    expect(outChunks.join('')).not.toContain('sk-test-key-123');
+    expect(errChunks.join('')).toContain('boom no meio do turno');
+    expect(errChunks.join('')).not.toContain('sk-test-key-123');
+  });
+
+  test('falha em createSession (setup) com --json: envelope parseável no stdout, exit 1', async () => {
+    const workspace = tempDir();
+    const { outChunks, out, errChunks, err } = buffers();
+    const code = await runCli(['run', 'tarefa', '--json', '--profile', 'invalido'], {
+      client: new MaritacaClient({ apiKey: 'k', baseUrl: 'https://chat.maritaca.ai/api', client: fakeOpenAI() }),
+      hand: new NoopHand(),
+      env: {},
+      cwd: workspace,
+      homeDir: workspace,
+      out,
+      err,
+      interactive: false,
+    });
+
+    expect(code).toBe(1);
+    const json = JSON.parse(outChunks.join('')) as { sessionId: string | null; finalText: string | null; error: string };
+    expect(json.sessionId).toBeNull();
+    expect(json.finalText).toBeNull();
+    expect(json.error).toContain('--profile inválido');
+    expect(errChunks.join('')).toContain('--profile inválido');
+  });
+
+  test('erro de argumentos com --json no argv: envelope parseável no stdout, exit 2', async () => {
+    const workspace = tempDir();
+    const { outChunks, out, errChunks, err } = buffers();
+    const code = await runCli(['run', 'tarefa', '--json', '--nope'], {
+      env: {},
+      cwd: workspace,
+      homeDir: workspace,
+      out,
+      err,
+      interactive: false,
+    });
+
+    expect(code).toBe(2);
+    const json = JSON.parse(outChunks.join('')) as { sessionId: string | null; error: string };
+    expect(json.sessionId).toBeNull();
+    expect(json.error).toContain('--nope');
+    expect(errChunks.join('')).toContain('--nope');
+  });
+
+  test('erro fatal no catch geral (eval --suite inválida) com --json: envelope parseável no stdout, exit 1', async () => {
+    const workspace = tempDir();
+    const { outChunks, out, errChunks, err } = buffers();
+    const code = await runCli(['eval', '--suite', 'física', '--json', '--dry-run'], {
+      env: {},
+      cwd: workspace,
+      homeDir: workspace,
+      out,
+      err,
+      interactive: false,
+    });
+
+    expect(code).toBe(1);
+    const json = JSON.parse(outChunks.join('')) as { sessionId: string | null; finalText: string | null; error: string };
+    expect(json.sessionId).toBeNull();
+    expect(json.finalText).toBeNull();
+    expect(json.error).toContain('--suite inválida');
+    expect(errChunks.join('')).toContain('--suite inválida');
   });
 });
 
