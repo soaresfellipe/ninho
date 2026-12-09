@@ -18,6 +18,7 @@ import {
   CliUsageError,
   parseCliArgs,
   resolveSurfaceMaxSteps,
+  resolveVerifyOnStop,
   runCli,
 } from '../../src/surfaces/cli.ts';
 import { DEFAULT_CONFIG } from '../../src/config.ts';
@@ -93,6 +94,15 @@ describe('parseCliArgs', () => {
     expect(() => parseCliArgs(['--max-steps', 'zero'])).toThrow(CliUsageError);
   });
 
+  test('--verify e --no-verify são parseados como flags booleanas', () => {
+    expect(parseCliArgs(['run', 'x', '--verify']).verify).toBe(true);
+    expect(parseCliArgs(['run', 'x', '--verify']).noVerify).toBeUndefined();
+    expect(parseCliArgs(['run', 'x', '--no-verify']).noVerify).toBe(true);
+    expect(parseCliArgs(['run', 'x', '--no-verify']).verify).toBeUndefined();
+    expect(parseCliArgs(['--no-verify']).command).toBe('chat');
+    expect(parseCliArgs(['--no-verify']).noVerify).toBe(true);
+  });
+
   test('--help lança CliUsageError com o texto de ajuda', () => {
     try {
       parseCliArgs(['--help']);
@@ -101,6 +111,36 @@ describe('parseCliArgs', () => {
       expect(error).toBeInstanceOf(CliUsageError);
       expect((error as CliUsageError).message).toBe(CLI_HELP);
     }
+  });
+});
+
+// -- resolveVerifyOnStop (Issue #4) -------------------------------------------
+
+describe('resolveVerifyOnStop', () => {
+  const runGuided = { command: 'run' as const, effectiveProfile: 'guided' as const };
+
+  test('flags vencem tudo: --verify força true; --no-verify força false', () => {
+    expect(resolveVerifyOnStop({ ...runGuided, flag: true, explicitConfig: false })).toBe(true);
+    expect(resolveVerifyOnStop({ ...runGuided, flag: false, explicitConfig: true })).toBe(false);
+    expect(resolveVerifyOnStop({ command: 'chat', effectiveProfile: 'guided', flag: true })).toBe(true);
+  });
+
+  test('valor explícito de config.json/env é respeitado quando não há flag', () => {
+    expect(resolveVerifyOnStop({ ...runGuided, explicitConfig: false })).toBe(false);
+    expect(resolveVerifyOnStop({ ...runGuided, explicitConfig: true })).toBe(true);
+    expect(resolveVerifyOnStop({ command: 'chat', effectiveProfile: 'freehand', explicitConfig: true })).toBe(true);
+  });
+
+  test('default: ninho run headless com perfil guided → ligado', () => {
+    expect(resolveVerifyOnStop(runGuided)).toBe(true);
+  });
+
+  test('default: chat interativo, run freehand e demais comandos → desligado', () => {
+    expect(resolveVerifyOnStop({ command: 'chat', effectiveProfile: 'guided' })).toBe(false);
+    expect(resolveVerifyOnStop({ command: 'run', effectiveProfile: 'freehand' })).toBe(false);
+    expect(resolveVerifyOnStop({ command: 'doctor', effectiveProfile: 'guided' })).toBe(false);
+    expect(resolveVerifyOnStop({ command: 'eval', effectiveProfile: 'guided' })).toBe(false);
+    expect(resolveVerifyOnStop({ command: 'acp', effectiveProfile: 'guided' })).toBe(false);
   });
 });
 
@@ -264,7 +304,7 @@ describe('runCli run (headless com mock injetado)', () => {
     const errChunks: string[] = [];
     const err = { write: (s: string) => { errChunks.push(s); return true; } } as unknown as NodeJS.WritableStream;
 
-    const code = await runCli(['run', 'prepare o projeto', '--json', '--session', 's_headless'], {
+    const code = await runCli(['run', 'prepare o projeto', '--no-verify', '--json', '--session', 's_headless'], {
       client: new MaritacaClient({ apiKey: 'k', baseUrl: 'https://chat.maritaca.ai/api', client: fake }),
       hand,
       env: {},
@@ -314,7 +354,156 @@ describe('runCli run (headless com mock injetado)', () => {
     expect(code).toBe(1);
     expect(errChunks.join('')).toContain('boom offline');
   });
+
+  test('run sem flags com perfil guided liga verifyOnStop: verifier roda no stop (Issue #4)', async () => {
+    const workspace = tempDir();
+    const verdictJson = JSON.stringify({ passed: true, score: 9, summary: 'entrega ok', issues: [], suggestions: [] });
+    let call = 0;
+    const fake = {
+      responses: {
+        create: async () => {
+          call += 1;
+          if (call === 1) {
+            return (async function* () {
+              yield { type: 'response.output_item.done', item: { type: 'function_call', call_id: 'c1', name: 'shell', arguments: '{"command":"prepare","timeout_s":10}' } };
+              yield { type: 'response.completed', response: { output: [{ type: 'function_call', call_id: 'c1', name: 'shell', arguments: '{"command":"prepare","timeout_s":10}' }], usage: { input_tokens: 400, input_tokens_details: { cached_tokens: 0 }, output_tokens: 50, output_tokens_details: { reasoning_tokens: 25 }, total_tokens: 450 } } };
+            })();
+          }
+          if (call === 2) {
+            return (async function* () {
+              yield { type: 'response.output_item.done', item: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'feito' }] } };
+              yield { type: 'response.completed', response: { output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'feito' }] }], usage: { input_tokens: 600, input_tokens_details: { cached_tokens: 500 }, output_tokens: 30, output_tokens_details: { reasoning_tokens: 10 }, total_tokens: 630 } } };
+            })();
+          }
+          // Chamada 3: o Verifier independente (createResponse não-streaming).
+          return {
+            output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: verdictJson }] }],
+            usage: { input_tokens: 120, input_tokens_details: { cached_tokens: 0 }, output_tokens: 40, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 160 },
+          };
+        },
+      },
+    } as unknown as OpenAI;
+
+    class ScriptHand implements Hand {
+      readonly name = 'script';
+      commands: string[] = [];
+      async execute(command: string): Promise<{ exitCode: number; output: string; timedOut: boolean; durationMs: number }> {
+        this.commands.push(command);
+        return { exitCode: 0, output: `executado: ${command}`, timedOut: false, durationMs: 2 };
+      }
+      async dispose(): Promise<void> {}
+    }
+    const hand = new ScriptHand();
+    const outChunks: string[] = [];
+    const out = { write: (s: string) => { outChunks.push(s); return true; } } as unknown as NodeJS.WritableStream;
+    const errChunks: string[] = [];
+    const err = { write: (s: string) => { errChunks.push(s); return true; } } as unknown as NodeJS.WritableStream;
+
+    const code = await runCli(['run', 'prepare o projeto', '--json'], {
+      client: new MaritacaClient({ apiKey: 'k', baseUrl: 'https://chat.maritaca.ai/api', client: fake }),
+      hand,
+      env: {},
+      cwd: workspace,
+      homeDir: workspace,
+      out,
+      err,
+      interactive: false,
+    });
+
+    expect(code).toBe(0);
+    // Com `--json`, todo o progresso vai para o stderr (Issue #2): o stdout
+    // fica exclusivamente com o envelope JSON.
+    expect(errChunks.join('')).not.toContain('"finalText"');
+    // O verifier coletou contexto do workspace no stop (verifier rodou).
+    expect(hand.commands).toContain('prepare');
+    expect(hand.commands).toContain('git diff');
+    expect(hand.commands).toContain('git status -s');
+    const json = JSON.parse(outChunks.join('')) as { finalText: string };
+    expect(json.finalText).toBe('feito');
+  });
+
+  test('NINHO_VERIFY=false explícito no env vence o default guided de run', async () => {
+    const workspace = tempDir();
+    let call = 0;
+    const fake = {
+      responses: {
+        create: async () => {
+          call += 1;
+          if (call === 1) {
+            return (async function* () {
+              yield { type: 'response.output_item.done', item: { type: 'function_call', call_id: 'c1', name: 'shell', arguments: '{"command":"prepare","timeout_s":10}' } };
+              yield { type: 'response.completed', response: { output: [{ type: 'function_call', call_id: 'c1', name: 'shell', arguments: '{"command":"prepare","timeout_s":10}' }], usage: { input_tokens: 400, input_tokens_details: { cached_tokens: 0 }, output_tokens: 50, output_tokens_details: { reasoning_tokens: 25 }, total_tokens: 450 } } };
+            })();
+          }
+          return (async function* () {
+            yield { type: 'response.output_item.done', item: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'feito' }] } };
+            yield { type: 'response.completed', response: { output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'feito' }] }], usage: { input_tokens: 600, input_tokens_details: { cached_tokens: 500 }, output_tokens: 30, output_tokens_details: { reasoning_tokens: 10 }, total_tokens: 630 } } };
+          })();
+        },
+      },
+    } as unknown as OpenAI;
+    const hand = new ScriptHandStub();
+    const code = await runCli(['run', 'prepare o projeto'], {
+      client: new MaritacaClient({ apiKey: 'k', baseUrl: 'https://chat.maritaca.ai/api', client: fake }),
+      hand,
+      env: { NINHO_VERIFY: 'false' },
+      cwd: workspace,
+      homeDir: workspace,
+      out: { write: () => true } as unknown as NodeJS.WritableStream,
+      err: { write: () => true } as unknown as NodeJS.WritableStream,
+      interactive: false,
+    });
+    expect(code).toBe(0);
+    // Sem verifier: nenhum git diff/status coletado no stop.
+    expect(hand.commands).toEqual(['prepare']);
+  });
+
+  test('run --profile freehand não liga verifyOnStop por padrão', async () => {
+    const workspace = tempDir();
+    let call = 0;
+    const fake = {
+      responses: {
+        create: async () => {
+          call += 1;
+          if (call === 1) {
+            return (async function* () {
+              yield { type: 'response.output_item.done', item: { type: 'function_call', call_id: 'c1', name: 'shell', arguments: '{"command":"prepare","timeout_s":10}' } };
+              yield { type: 'response.completed', response: { output: [{ type: 'function_call', call_id: 'c1', name: 'shell', arguments: '{"command":"prepare","timeout_s":10}' }], usage: { input_tokens: 400, input_tokens_details: { cached_tokens: 0 }, output_tokens: 50, output_tokens_details: { reasoning_tokens: 25 }, total_tokens: 450 } } };
+            })();
+          }
+          return (async function* () {
+            yield { type: 'response.output_item.done', item: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'feito' }] } };
+            yield { type: 'response.completed', response: { output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'feito' }] }], usage: { input_tokens: 600, input_tokens_details: { cached_tokens: 500 }, output_tokens: 30, output_tokens_details: { reasoning_tokens: 10 }, total_tokens: 630 } } };
+          })();
+        },
+      },
+    } as unknown as OpenAI;
+    const hand = new ScriptHandStub();
+    const code = await runCli(['run', 'prepare o projeto', '--profile', 'freehand'], {
+      client: new MaritacaClient({ apiKey: 'k', baseUrl: 'https://chat.maritaca.ai/api', client: fake }),
+      hand,
+      env: {},
+      cwd: workspace,
+      homeDir: workspace,
+      out: { write: () => true } as unknown as NodeJS.WritableStream,
+      err: { write: () => true } as unknown as NodeJS.WritableStream,
+      interactive: false,
+    });
+    expect(code).toBe(0);
+    expect(hand.commands).toEqual(['prepare']);
+  });
 });
+
+/** Hand de script reutilizável nos testes de verifyOnStop. */
+class ScriptHandStub implements Hand {
+  readonly name = 'script';
+  commands: string[] = [];
+  async execute(command: string): Promise<{ exitCode: number; output: string; timedOut: boolean; durationMs: number }> {
+    this.commands.push(command);
+    return { exitCode: 0, output: `executado: ${command}`, timedOut: false, durationMs: 2 };
+  }
+  async dispose(): Promise<void> {}
+}
 
 // -- run --json: stdout exclusivamente JSON -----------------------------------
 

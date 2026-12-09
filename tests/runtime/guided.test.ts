@@ -162,6 +162,37 @@ describe('buildGuidedInstructions', () => {
     expect(prompt).not.toContain('ninho-search');
     expect(prompt).toContain('Bash');
   });
+
+  test('checklist de encerramento cobre requisitos e edge cases (Issue #4) e segue 100% estático', () => {
+    const promptA = buildGuidedInstructions({
+      workspaceDir: '/home/dev/proj-a',
+      platform: 'posix',
+      transcriptPath: '/home/dev/proj-a/.ninho/sessions/s1/transcript.json',
+    });
+    const promptB = buildGuidedInstructions({
+      workspaceDir: '/tmp/ninho-eval-abc-123',
+      platform: 'posix',
+      transcriptPath: '/tmp/ninho-eval-abc-123/.ninho/sessions/s2/transcript.json',
+    });
+    // Mesma saída independente de workspace/transcript (prefixo de KV-cache).
+    expect(promptA).toBe(promptB);
+    // Checklist de encerramento presente: requisitos + edge cases + prova no shell.
+    expect(promptA).toContain('Checklist de encerramento');
+    expect(promptA).toContain('requisito por requisito');
+    expect(promptA).toContain('casos de borda');
+    expect(promptA).toContain('entradas vazias/nulas/malformadas');
+    expect(promptA).toContain('valores nos limites');
+    expect(promptA).toContain('formatos alternativos');
+    expect(promptA).toContain('flags ou opções combinadas');
+    expect(promptA).toContain('compatibilidade com o comportamento existente');
+    expect(promptA).toContain('CONTINUE');
+    expect(promptA).toContain('NÃO é motivo para encerrar cedo');
+    // Nenhum valor dinâmico vazou no checklist.
+    expect(promptA).not.toContain('proj-a');
+    expect(promptA).not.toContain('ninho-eval-abc-123');
+    expect(promptA).not.toMatch(/\b20\d{2}-\d{2}-\d{2}\b/);
+    expect(promptA).not.toMatch(/turno \d+/);
+  });
 });
 
 describe('executeGuidedLocalTool — read_file', () => {

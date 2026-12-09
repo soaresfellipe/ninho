@@ -8,7 +8,7 @@
  *   ninho doctor             → diagnóstico de ambiente (nunca imprime a chave)
  *
  * Flags: --model --effort --context --trust <ask|full> --profile <auto|freehand|guided>
- *        --verify --br-sp --flex --no-flex-fallback --session <id> --cwd <dir>
+ *        --verify --no-verify --br-sp --flex --no-flex-fallback --session <id> --cwd <dir>
  *        --max-steps <n> --json
  */
 
@@ -18,11 +18,13 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   ensureSessionDir,
+  explicitVerifyOnStop,
   loadConfig,
   redactConfig,
   resolveEffectiveModel,
   type ConfigOverrides,
 } from '../config.ts';
+import { resolveEffectiveProfile } from '../runtime/profiles/guided.ts';
 import { MaritacaClient } from '../provider/maritaca.ts';
 import { NativeToolsService } from '../provider/native-tools.ts';
 import { BrSpAuditLogger } from '../provider/audit.ts';
@@ -67,7 +69,9 @@ Flags:
   --trust <modo>        ask (padrão: confirma risco alto) | full
   --profile <modo>      auto (padrão: guided p/ S5 e S5-nano, freehand p/ sabia-4-thinking) |
                         freehand | guided
-  --verify               roda o Verifier independente no fim de cada turno
+  --verify               força o Verifier independente no fim de cada turno
+  --no-verify            desliga o Verifier (padrão: ligado em "run" com
+                         perfil guided; desligado no chat e no freehand)
   --br-sp               usa a variante -br-sp (+30%, inferência no Brasil,
                         trilha de auditoria audit-br-sp.jsonl)
   --flex                service_tier flex (-50%, pode enfileirar)
@@ -115,8 +119,10 @@ export interface ParsedCli {
   trust?: string | undefined;
   /** `auto`, `freehand` ou `guided` (flag `--profile`). */
   profile?: string | undefined;
-  /** Flag `--verify`: Verifier independente no fim de cada turno. */
+  /** Flag `--verify`: força o Verifier independente no fim de cada turno. */
   verify?: boolean | undefined;
+  /** Flag `--no-verify`: desliga o Verifier mesmo em `run` com perfil guided. */
+  noVerify?: boolean | undefined;
   brSp?: boolean | undefined;
   flex?: boolean | undefined;
   /** `false` quando `--no-flex-fallback` (padrão: herda do config). */
@@ -177,6 +183,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCli {
         break;
       case '--verify':
         parsed.verify = true;
+        break;
+      case '--no-verify':
+        parsed.noVerify = true;
         break;
       case '--br-sp':
         parsed.brSp = true;
@@ -486,6 +495,27 @@ function write(stream: NodeJS.WritableStream, text: string): void {
 }
 
 /**
+ * Política de `verifyOnStop` (Issue #4 — quase-passes no perfil guided):
+ * 1. `--verify` / `--no-verify` vencem qualquer coisa;
+ * 2. um valor EXPLÍCITO de config.json/env (`explicitVerifyOnStop`) é respeitado;
+ * 3. sem nenhum override, `ninho run` (headless) com perfil efetivo `guided`
+ *    liga o Verifier por padrão; `chat` interativo e perfil `freehand`
+ *    permanecem desligados.
+ */
+export function resolveVerifyOnStop(params: {
+  /** Resultado das flags: `true` (`--verify`), `false` (`--no-verify`) ou ausente. */
+  flag?: boolean | undefined;
+  /** Valor explícito de config.json/env (undefined = ninguém configurou). */
+  explicitConfig?: boolean | undefined;
+  command: ParsedCli['command'];
+  effectiveProfile: 'freehand' | 'guided';
+}): boolean {
+  if (params.flag !== undefined) return params.flag;
+  if (params.explicitConfig !== undefined) return params.explicitConfig;
+  return params.command === 'run' && params.effectiveProfile === 'guided';
+}
+
+/**
  * Remove segredos (hoje, `MARITACA_API_KEY`) de mensagens de erro antes de
  * qualquer emissão estruturada ou legível. NUNCA serializar a chave crua.
  */
@@ -567,13 +597,15 @@ async function createSession(
   const jsonMode = parsed.json === true;
   const progress = jsonMode ? (deps.err ?? process.stderr) : (deps.out ?? process.stdout);
   const cwd = resolve(deps.cwd ?? parsed.cwd ?? process.cwd());
+  const verifyFlag: boolean | undefined =
+    parsed.verify === true ? true : parsed.noVerify === true ? false : undefined;
   const overrides: ConfigOverrides = {
     ...(parsed.model !== undefined ? { model: parsed.model } : {}),
     ...(parsed.effort !== undefined ? { reasoningEffort: parsed.effort as ReasoningEffort } : {}),
     ...(parsed.context !== undefined ? { reasoningContext: parsed.context as ReasoningContext } : {}),
     ...(parsed.trust !== undefined ? { trust: parsed.trust as TrustMode } : {}),
     ...(parsed.flexFallback !== undefined ? { flexFallback: parsed.flexFallback } : {}),
-    ...(parsed.verify === true ? { verifyOnStop: true } : {}),
+    ...(verifyFlag !== undefined ? { verifyOnStop: verifyFlag } : {}),
   };
   if (parsed.profile !== undefined) {
     if (parsed.profile === 'auto') {
@@ -589,6 +621,27 @@ async function createSession(
   const brSp = parsed.brSp === true;
   const model = String(resolveEffectiveModel(config.model, brSp));
   const effectiveConfig = { ...config, model };
+  // Padrão por comando/perfil (Issue #4): em `ninho run` headless com perfil
+  // efetivo `guided`, liga o Verifier no stop — salvo flag `--verify`/
+  // `--no-verify` ou valor explícito de config.json/env (respeitado).
+  if (verifyFlag === undefined) {
+    const effectiveProfile = resolveEffectiveProfile({
+      requestedProfile: config.profile,
+      model,
+      reasoningEffort: config.reasoningEffort,
+      autoProfile: config.autoProfile,
+    });
+    effectiveConfig.verifyOnStop = resolveVerifyOnStop({
+      flag: verifyFlag,
+      explicitConfig: explicitVerifyOnStop({
+        cwd,
+        ...(deps.homeDir !== undefined ? { homeDir: deps.homeDir } : {}),
+        ...(deps.env !== undefined ? { env: deps.env } : {}),
+      }),
+      command: parsed.command,
+      effectiveProfile,
+    });
+  }
   const interactive = deps.interactive ?? process.stdin.isTTY === true;
   const serviceTier = parsed.flex === true ? ('flex' as const) : undefined;
   const sessionId = parsed.session ?? generateSessionId();
@@ -814,6 +867,7 @@ async function runAcp(parsed: ParsedCli, deps: RunCliDeps): Promise<number> {
   if (parsed.trust !== undefined) overrides.trust = parsed.trust as TrustMode;
   if (parsed.flexFallback !== undefined) overrides.flexFallback = parsed.flexFallback;
   if (parsed.verify === true) overrides.verifyOnStop = true;
+  if (parsed.noVerify === true) overrides.verifyOnStop = false;
   if (parsed.profile !== undefined) {
     if (parsed.profile === 'auto') {
       overrides.autoProfile = true;
