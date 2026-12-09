@@ -94,6 +94,49 @@ import { clampTimeoutSeconds } from '../hands/interface.ts';
 
 export const DEFAULT_MAX_STEPS = 40;
 
+/**
+ * Default de `maxSteps` para `ninho run` (headless): tarefas long-horizon
+ * truncavam com 40 passos (Issue #3); o modo headless não paga o custo de
+ * interação do REPL e pode pagar mais passos por turno.
+ */
+export const DEFAULT_HEADLESS_MAX_STEPS = 200;
+
+/** Fração de `maxSteps` que dispara o aviso proativo de orçamento restante. */
+export const BUDGET_WARNING_FRACTION = 0.8;
+
+/**
+ * Aviso proativo de orçamento restante para o passo atual do turno (Issue #3).
+ *
+ * Regras determinísticas e fáceis de testar:
+ * - Ao cruzar ~80% de `maxSteps` (`step === Math.ceil(maxSteps * 0.8)`),
+ *   DESDE que sobre pelo menos 1 passo (o aviso "restam 0" é absurdo);
+ * - No último passo antes do corte (quando há mais de 1 passo no total),
+ *   pedindo resposta final sem novas tool calls;
+ * - `maxSteps <= 1` nunca avisa (tarefa trivial não precisa de orçamento).
+ *
+ * O retorno entra SOMENTE no transcript (mensagem `user` no tail do canônico,
+ * mesmo mecanismo append-only do feedback de rollback) — NUNCA em
+ * `instructions`, preservando o prefixo estático do KV-cache (invariante 5).
+ */
+export function budgetWarningForStep(step: number, maxSteps: number): string | undefined {
+  if (maxSteps <= 1) return undefined;
+  const threshold = Math.ceil(maxSteps * BUDGET_WARNING_FRACTION);
+  if (step === threshold && step < maxSteps) {
+    const remaining = maxSteps - step;
+    return (
+      `[ninho] Aviso de orçamento: restam ${remaining} de ${maxSteps} passos; ` +
+      `finalize a implementação, rode os testes finais e salve/verifique o trabalho antes do limite.`
+    );
+  }
+  if (step === maxSteps) {
+    return (
+      `[ninho] Aviso de orçamento: este é o último passo (${step} de ${maxSteps}); ` +
+      `entregue agora a resposta final sem novas tool calls.`
+    );
+  }
+  return undefined;
+}
+
 const SESSION_CONTEXT_HEADER_START = '[Contexto da sessão]';
 const SESSION_CONTEXT_HEADER_END = '[/Contexto da sessão]';
 
@@ -1150,6 +1193,28 @@ export class AgentSession {
             savedChars: compaction.savedChars,
           });
         }
+      }
+
+      // 2a-ter. Aviso proativo de orçamento restante (Issue #3): entra
+      // SOMENTE no transcript (mensagem `user` no tail do canônico, mesmo
+      // mecanismo append-only do feedback de rollback) — NUNCA em
+      // `instructions`, que permanece 100% estática entre passos (invariante
+      // do KV-cache de 90%).
+      const budgetWarning = budgetWarningForStep(step, this.maxSteps);
+      if (budgetWarning !== undefined) {
+        const notice: ResponseInputItem = {
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_text', text: budgetWarning }],
+        };
+        this.transcript.setCanonical([...this.transcript.items, notice]);
+        this.transcript.writeProjection();
+        this.store.appendEvent({
+          type: 'budget_warning',
+          step,
+          maxSteps: this.maxSteps,
+          remaining: this.maxSteps - step,
+        });
       }
 
       // 2b. Chamada streaming à API (store: false).
