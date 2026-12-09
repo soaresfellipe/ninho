@@ -65,7 +65,14 @@ describe('offloadOutputIfNeeded', () => {
       });
       expect(result.offloadedTo).toBeDefined();
       expect(result.offloadedTo!.startsWith(path.join(tmp, 'outputs'))).toBe(true);
-      expect(result.offloadedTo).toMatch(/^[a-zA-Z]:\\[\w\\.-]+\.log$/);
+      // Formato do caminho varia por SO: drive-letter no Windows,
+      // absoluto POSIX no Linux/macOS.
+      if (process.platform === 'win32') {
+        expect(result.offloadedTo).toMatch(/^[a-zA-Z]:\\[\w\\.-]+\.log$/);
+      } else {
+        expect(path.isAbsolute(result.offloadedTo!)).toBe(true);
+        expect(result.offloadedTo!.endsWith('.log')).toBe(true);
+      }
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }
