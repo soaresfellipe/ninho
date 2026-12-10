@@ -1,0 +1,8 @@
+instances.json
+state.json
+report.json
+preds.json
+preds.jsonl
+__pycache__/
+results/*
+!results/ninho-s5-tsjs-2026-12-09.json
