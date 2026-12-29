@@ -1,0 +1,14 @@
+[package]
+name = "ninho"
+version = "0.1.0"
+edition = "2024"
+description = "Agente de código no terminal para os modelos da Maritaca AI"
+license = "MIT"
+repository = "https://github.com/soaresfellipe/ninho"
+readme = "README.md"
+keywords = ["agent", "cli", "maritaca", "llm"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+
+[dev-dependencies]
