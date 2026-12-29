@@ -8,6 +8,7 @@ use rustyline::error::ReadlineError;
 use ninho::agent::{Agent, AgentConfig};
 use ninho::client::MaritacaClient;
 use ninho::config::{self, Config, ConfigOverrides, ReasoningEffort};
+use ninho::sanitize::sanitize_terminal;
 use ninho::ui::TerminalUi;
 use ninho::usage::{format_brl, format_int};
 
@@ -17,7 +18,7 @@ Comandos:
   /modelo [nome]      mostra os modelos disponíveis ou troca o modelo da sessão
   /esforco [nivel]    mostra ou define o esforço de raciocínio (none, minimal, low, medium, high, xhigh ou padrao)
   /raciocinio         mostra ou oculta o raciocínio do modelo
-  /auto               liga ou desliga a aprovação automática de write, edit e shell
+  /auto               liga ou desliga a aprovação automática de write, edit, shell e acesso fora do projeto
   /custo              mostra o uso de tokens e o custo estimado da sessão
   /limpar             apaga a conversa e as estatísticas da sessão
   /sair               encerra o ninho
@@ -25,7 +26,7 @@ Comandos:
 Dicas:
   • Setas ↑/↓ navegam pelo histórico de comandos.
   • Ctrl+C cancela a linha atual; Ctrl+D ou /sair encerra.
-  • Para liberar write, edit e shell sem confirmação, use /auto ou comece com -y.";
+  • Para liberar write, edit, shell e acesso fora do projeto sem confirmação, use /auto ou comece com -y.";
 
 const MODELS_HELP: &str = "\
 Modelos disponíveis:
@@ -61,7 +62,7 @@ struct Cli {
     #[arg(long, value_name = "NIVEL")]
     effort: Option<String>,
 
-    /// Aprova automaticamente write, edit e shell, sem pedir confirmação
+    /// Aprova automaticamente write, edit, shell e acesso fora do projeto, sem pedir confirmação
     #[arg(short = 'y', long = "auto", alias = "yolo")]
     auto_approve: bool,
 
@@ -94,7 +95,7 @@ fn main() -> ExitCode {
     let config = match config::resolve(overrides, &env) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("erro: {e}");
+            eprintln!("erro: {}", sanitize_terminal(&e.to_string()));
             return ExitCode::from(2);
         }
     };
@@ -107,7 +108,7 @@ fn main() -> ExitCode {
     let client = match MaritacaClient::from_config(&config) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("erro: {e}");
+            eprintln!("erro: {}", sanitize_terminal(&e.to_string()));
             return ExitCode::from(1);
         }
     };
@@ -121,7 +122,16 @@ fn main() -> ExitCode {
         }
         let mut ui = TerminalUi::non_interactive(agent.config().show_reasoning);
         return match agent.run_turn(&prompt, &mut ui) {
-            Ok(_) => ExitCode::SUCCESS,
+            Ok(result) => {
+                if result.text.trim().is_empty() && result.iterations <= 1 {
+                    ui.error(
+                        "a resposta do modelo veio vazia (sem texto nem chamada de ferramenta).",
+                    );
+                    ExitCode::from(1)
+                } else {
+                    ExitCode::SUCCESS
+                }
+            }
             Err(e) => {
                 ui.error(&e.to_string());
                 ExitCode::from(1)
@@ -325,9 +335,9 @@ fn handle_command(line: &str, agent: &mut Agent, ui: &mut TerminalUi, cwd: &Path
             let auto = !agent.auto_approve();
             agent.set_auto_approve(auto);
             ui.info(if auto {
-                "Modo automático ligado: write, edit e shell rodam sem confirmação."
+                "Modo automático ligado: write, edit, shell e acesso fora do projeto rodam sem confirmação."
             } else {
-                "Modo automático desligado: write, edit e shell pedem confirmação."
+                "Modo automático desligado: write, edit, shell e acesso fora do projeto pedem confirmação."
             });
         }
         "/limpar" | "/clear" => {

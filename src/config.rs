@@ -60,8 +60,8 @@ impl fmt::Display for ReasoningEffort {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct FileConfig {
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
@@ -71,6 +71,21 @@ pub struct FileConfig {
     pub shell_timeout_secs: Option<u64>,
     pub api_key: Option<String>,
     pub base_url: Option<String>,
+}
+
+impl fmt::Debug for FileConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileConfig")
+            .field("model", &self.model)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("max_output_tokens", &self.max_output_tokens)
+            .field("show_reasoning", &self.show_reasoning)
+            .field("auto_approve", &self.auto_approve)
+            .field("shell_timeout_secs", &self.shell_timeout_secs)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redigida>"))
+            .field("base_url", &self.base_url)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -83,7 +98,7 @@ pub struct ConfigOverrides {
     pub base_url: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     pub api_key: Option<String>,
     pub model: String,
@@ -94,6 +109,22 @@ pub struct Config {
     pub shell_timeout: Duration,
     pub base_url: String,
     pub config_path: Option<PathBuf>,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redigida>"))
+            .field("model", &self.model)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("max_output_tokens", &self.max_output_tokens)
+            .field("show_reasoning", &self.show_reasoning)
+            .field("auto_approve", &self.auto_approve)
+            .field("shell_timeout", &self.shell_timeout)
+            .field("base_url", &self.base_url)
+            .field("config_path", &self.config_path)
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -181,9 +212,10 @@ pub fn config_candidates(env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
         if let Some(appdata) = env_non_empty(env, "APPDATA") {
             paths.push(PathBuf::from(&appdata).join("ninho").join(CONFIG_FILE_NAME));
         }
-        if let Some(home) = env_non_empty(env, "HOME") {
+        let profile = env_non_empty(env, "USERPROFILE").or_else(|| env_non_empty(env, "HOME"));
+        if let Some(profile) = profile {
             paths.push(
-                PathBuf::from(home)
+                PathBuf::from(profile)
                     .join(".config")
                     .join("ninho")
                     .join(CONFIG_FILE_NAME),
@@ -334,6 +366,7 @@ pub fn resolve(
         .map(|u| u.trim().trim_end_matches('/').to_string())
         .filter(|u| !u.is_empty())
         .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+    validate_base_url(&base_url)?;
 
     Ok(Config {
         api_key,
@@ -346,6 +379,22 @@ pub fn resolve(
         base_url,
         config_path,
     })
+}
+
+fn validate_base_url(url: &str) -> Result<(), ConfigError> {
+    let valid = match reqwest::Url::parse(url) {
+        Ok(parsed) => matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some(),
+        Err(_) => false,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(ConfigError::Invalid {
+            key: "base_url".to_string(),
+            value: url.to_string(),
+            expected: "uma URL http(s) válida, ex.: https://chat.maritaca.ai/api",
+        })
+    }
 }
 
 /// Lê um arquivo de configuração específico (usado para diagnóstico e testes).
@@ -492,5 +541,87 @@ api_key = "chave-do-arquivo"
         let env = env_map(&[("NINHO_BASE_URL", "https://exemplo.test/api/")]);
         let cfg = resolve(ConfigOverrides::default(), &env).unwrap();
         assert_eq!(cfg.base_url, "https://exemplo.test/api");
+    }
+
+    #[test]
+    fn base_url_invalida_e_rejeitada() {
+        for bad in [
+            "nao-e-url",
+            "ftp://exemplo.test",
+            "http://",
+            "chat.maritaca.ai",
+        ] {
+            let env = env_map(&[("NINHO_BASE_URL", bad)]);
+            let err = resolve(ConfigOverrides::default(), &env).unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("base_url"), "para {bad}: {msg}");
+            assert!(msg.contains("http"), "para {bad}: {msg}");
+        }
+        let cli = ConfigOverrides {
+            base_url: Some("nao-e-url".to_string()),
+            ..Default::default()
+        };
+        assert!(resolve(cli, &env_map(&[])).is_err());
+    }
+
+    #[test]
+    fn chave_desconhecida_no_toml_e_erro() {
+        let dir = temp_dir();
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, "auto_aproved = true\n").unwrap();
+        let file_str = file.to_string_lossy().to_string();
+        let env = env_map(&[("NINHO_CONFIG", &file_str)]);
+        let err = resolve(ConfigOverrides::default(), &env).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, ConfigError::ConfigFile { .. }));
+        assert!(msg.contains("auto_aproved"), "{msg}");
+    }
+
+    #[test]
+    fn debug_redige_api_key() {
+        let env = env_map(&[("MARITACA_API_KEY", "segredo-super-secreto")]);
+        let cfg = resolve(ConfigOverrides::default(), &env).unwrap();
+        let rendered = format!("{cfg:?}");
+        assert!(!rendered.contains("segredo-super-secreto"), "{rendered}");
+        assert!(rendered.contains("redigida"), "{rendered}");
+
+        let file = FileConfig {
+            api_key: Some("outro-segredo".to_string()),
+            ..Default::default()
+        };
+        let rendered = format!("{file:?}");
+        assert!(!rendered.contains("outro-segredo"), "{rendered}");
+    }
+
+    #[test]
+    fn candidatos_de_config_por_sistema() {
+        let env = env_map(&[
+            ("APPDATA", "/appdata"),
+            ("USERPROFILE", "/perfil"),
+            ("HOME", "/home/antigo"),
+            ("XDG_CONFIG_HOME", "/xdg"),
+        ]);
+        let candidates = config_candidates(&env);
+        if cfg!(windows) {
+            assert_eq!(candidates[0], Path::new("/appdata/ninho/config.toml"));
+            assert_eq!(
+                candidates[1],
+                Path::new("/perfil/.config/ninho/config.toml"),
+                "fallback do Windows deve usar USERPROFILE: {candidates:?}"
+            );
+        } else {
+            assert_eq!(candidates[0], Path::new("/xdg/ninho/config.toml"));
+            assert_eq!(
+                candidates[1],
+                Path::new("/home/antigo/.config/ninho/config.toml")
+            );
+        }
+
+        // Sem USERPROFILE, o Windows aceita HOME como último recurso.
+        let env = env_map(&[("APPDATA", "/appdata"), ("HOME", "/home")]);
+        let candidates = config_candidates(&env);
+        if cfg!(windows) {
+            assert_eq!(candidates[1], Path::new("/home/.config/ninho/config.toml"));
+        }
     }
 }

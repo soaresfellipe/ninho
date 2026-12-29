@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::agent::{ApprovalDecision, SessionStats, Ui};
+use crate::sanitize::sanitize_terminal;
 use crate::tools::ToolOutcome;
 use crate::usage::{format_brl, format_int};
 
@@ -225,7 +226,8 @@ impl TerminalUi {
     /// Escreve no fluxo de status sem estilização (ajuda, listas).
     pub fn plain(&mut self, msg: &str) {
         self.finish_line();
-        self.write_status_line(msg);
+        let clean = sanitize_terminal(msg);
+        self.write_status_line(&clean);
     }
 
     fn stop_spinner(&mut self) {
@@ -258,15 +260,17 @@ impl TerminalUi {
     /// Mensagem informativa (dica, comando executado, etc.).
     pub fn info(&mut self, msg: &str) {
         self.finish_line();
-        let styled = style(self.status_color, DIM, msg);
+        let clean = sanitize_terminal(msg);
+        let styled = style(self.status_color, DIM, &clean);
         self.write_status_line(&styled);
     }
 
     /// Mensagem de erro.
     pub fn error(&mut self, msg: &str) {
         self.finish_line();
+        let clean = sanitize_terminal(msg);
         let prefix = style(self.status_color, &format!("{BOLD}{RED}"), "erro:");
-        let body = style(self.status_color, RED, msg);
+        let body = style(self.status_color, RED, &clean);
         self.write_status_line(&format!("{prefix} {body}"));
     }
 
@@ -279,6 +283,9 @@ impl TerminalUi {
         show_reasoning: bool,
     ) {
         let c = self.status_color;
+        let model = sanitize_terminal(model);
+        let effort_label = sanitize_terminal(effort_label);
+        let cwd_display = sanitize_terminal(&cwd.display().to_string());
         let title = style(c, &format!("{BOLD}{CYAN}"), "ninho");
         let subtitle = style(c, DIM, "agente de código para modelos Maritaca AI");
         self.write_status_line(&format!("{title} · {subtitle}"));
@@ -295,19 +302,15 @@ impl TerminalUi {
         self.write_status_line(&format!(
             "{} {} · {} {} · {} {} · {} {}",
             style(c, DIM, "modelo:"),
-            style(c, &format!("{BOLD}{GREEN}"), model),
+            style(c, &format!("{BOLD}{GREEN}"), &model),
             style(c, DIM, "raciocínio:"),
-            style(c, &format!("{BOLD}{MAGENTA}"), effort_label),
+            style(c, &format!("{BOLD}{MAGENTA}"), &effort_label),
             style(c, DIM, "auto:"),
             style(c, &format!("{BOLD}{YELLOW}"), auto_label),
             style(c, DIM, "raciocínio visível:"),
             style(c, &format!("{BOLD}{YELLOW}"), reasoning_label),
         ));
-        self.write_status_line(&format!(
-            "{} {}",
-            style(c, DIM, "diretório:"),
-            cwd.display()
-        ));
+        self.write_status_line(&format!("{} {}", style(c, DIM, "diretório:"), cwd_display));
         self.write_status_line(&style(
             c,
             DIM,
@@ -330,16 +333,22 @@ impl Ui for TerminalUi {
     fn on_text_delta(&mut self, text: &str) {
         self.stop_spinner();
         if self.mode != OutputMode::Text {
-            // No modo interativo texto e status compartilham o stdout, então a
-            // linha de raciocínio precisa ser encerrada antes do texto. No modo
-            // não interativo o raciocínio vai para o stderr, deixando o stdout
-            // apenas com o texto final.
-            if self.mode == OutputMode::Reasoning && self.interactive {
-                let _ = self.text_out.write_all(b"\n");
+            // Ao trocar de raciocínio para texto, encerra a linha de raciocínio
+            // no mesmo fluxo em que ela foi escrita (stdout no interativo,
+            // stderr no não interativo) antes de começar o texto.
+            if self.mode == OutputMode::Reasoning {
+                if self.interactive {
+                    let _ = self.text_out.write_all(b"\n");
+                    let _ = self.text_out.flush();
+                } else {
+                    let _ = self.status_out.write_all(b"\n");
+                    let _ = self.status_out.flush();
+                }
             }
             self.mode = OutputMode::Text;
         }
-        let _ = self.text_out.write_all(text.as_bytes());
+        let clean = sanitize_terminal(text);
+        let _ = self.text_out.write_all(clean.as_bytes());
         let _ = self.text_out.flush();
     }
 
@@ -350,18 +359,16 @@ impl Ui for TerminalUi {
         self.stop_spinner();
         if self.mode != OutputMode::Reasoning {
             if self.mode == OutputMode::Text {
-                if self.interactive {
-                    let _ = self.text_out.write_all(b"\n");
-                } else {
-                    let _ = self.status_out.write_all(b"\n");
-                }
+                // O texto vai para text_out; encerra a linha antes do raciocínio.
+                let _ = self.text_out.write_all(b"\n");
                 let _ = self.text_out.flush();
             }
             self.mode = OutputMode::Reasoning;
             let prefix = style(self.status_color, &format!("{DIM}{ITALIC}"), "· pensando: ");
             let _ = self.status_out.write_all(prefix.as_bytes());
         }
-        let styled = style(self.status_color, &format!("{DIM}{ITALIC}"), text);
+        let clean = sanitize_terminal(text);
+        let styled = style(self.status_color, &format!("{DIM}{ITALIC}"), &clean);
         let _ = self.status_out.write_all(styled.as_bytes());
         let _ = self.status_out.flush();
     }
@@ -373,8 +380,9 @@ impl Ui for TerminalUi {
 
     fn on_tool_call(&mut self, description: &str) {
         self.finish_line();
+        let clean = sanitize_terminal(description);
         let dot = style(self.status_color, &format!("{BOLD}{CYAN}"), "●");
-        let text = style(self.status_color, BOLD, description);
+        let text = style(self.status_color, BOLD, &clean);
         let _ = self.status_out.write_all(b"\n");
         self.write_status_line(&format!("{dot} {text}"));
     }
@@ -392,6 +400,7 @@ impl Ui for TerminalUi {
     fn approve(&mut self, _name: &str, description: &str, preview: &str) -> ApprovalDecision {
         self.finish_line();
         let c = self.status_color;
+        let description = sanitize_terminal(description);
         let header = style(
             c,
             &format!("{BOLD}{YELLOW}"),
@@ -399,7 +408,8 @@ impl Ui for TerminalUi {
         );
         self.write_status_line(&header);
         for line in preview.lines() {
-            let body = style(c, DIM, line);
+            let clean = sanitize_terminal(line);
+            let body = style(c, DIM, &clean);
             self.write_status_line(&format!("{} {body}", style(c, DIM, "│")));
         }
         self.write_status_line(&style(c, DIM, "└─"));
@@ -427,7 +437,7 @@ impl Ui for TerminalUi {
             ApprovalDecision::AlwaysAllow => style(
                 c,
                 GREEN,
-                "  permitido; write, edit e shell liberados nesta sessão",
+                "  permitido; write, edit, shell e acesso fora do projeto liberados nesta sessão",
             ),
             ApprovalDecision::Deny => style(c, RED, "  negado"),
         };
@@ -454,8 +464,10 @@ impl Ui for TerminalUi {
 }
 
 /// Primeiras linhas do resultado de uma ferramenta para exibir no terminal.
+/// O conteúdo vem de arquivos e comandos, então é higienizado antes de ir à tela.
 pub fn summarize_tool_result(name: &str, outcome: &ToolOutcome) -> Vec<String> {
-    let content = outcome.content.trim();
+    let sanitized = sanitize_terminal(&outcome.content);
+    let content = sanitized.trim();
     if content.is_empty() {
         return vec![if outcome.success {
             "(ok)".to_string()
@@ -664,5 +676,126 @@ mod tests {
     fn resumo_de_erro_mostra_ate_tres_linhas() {
         let err = ToolOutcome::err("a\nb\nc\nd");
         assert_eq!(summarize_tool_result("shell", &err), vec!["a", "b", "c"]);
+    }
+
+    fn usage_sample() -> (TokenUsage, SessionStats) {
+        (
+            TokenUsage {
+                input_tokens: 10,
+                cached_tokens: 0,
+                output_tokens: 5,
+                reasoning_tokens: 2,
+            },
+            SessionStats {
+                usage: TokenUsage::default(),
+                cost_brl: 0.0001,
+                cost_known: true,
+                requests: 1,
+            },
+        )
+    }
+
+    #[test]
+    fn raciocinio_com_texto_em_modo_nao_interativo_termina_a_linha_no_stderr() {
+        let text = Sink::default();
+        let status = Sink::default();
+        let mut ui = TerminalUi::with_sinks(
+            Box::new(text.clone()),
+            Box::new(status.clone()),
+            false,
+            true,
+            false,
+        );
+        ui.on_reasoning_delta("analisando o pedido");
+        ui.on_text_delta("resposta");
+        ui.on_step_end();
+        let (usage, session) = usage_sample();
+        ui.on_usage(&usage, &session);
+
+        assert_eq!(text.text(), "resposta\n");
+        let s = status.text();
+        assert!(
+            s.contains("· pensando: analisando o pedido\n"),
+            "linha de raciocínio deve ser encerrada antes do uso: {s:?}"
+        );
+        assert!(
+            s.contains("\n  · tokens:"),
+            "linha de uso deve começar em linha própria: {s:?}"
+        );
+        assert!(!s.contains("analisando o pedido  · tokens"), "{s:?}");
+    }
+
+    #[test]
+    fn raciocinio_sem_texto_em_modo_nao_interativo_termina_a_linha() {
+        let text = Sink::default();
+        let status = Sink::default();
+        let mut ui = TerminalUi::with_sinks(
+            Box::new(text.clone()),
+            Box::new(status.clone()),
+            false,
+            true,
+            false,
+        );
+        ui.on_reasoning_delta("só pensou");
+        ui.on_step_end();
+        let (usage, session) = usage_sample();
+        ui.on_usage(&usage, &session);
+
+        assert!(text.text().is_empty());
+        let s = status.text();
+        assert!(
+            s.contains("· pensando: só pensou\n  · tokens:"),
+            "uso deve vir em linha separada: {s:?}"
+        );
+    }
+
+    #[test]
+    fn saida_de_modelo_e_ferramentas_e_sanitizada() {
+        let text = Sink::default();
+        let status = Sink::default();
+        let mut ui = TerminalUi::with_sinks(
+            Box::new(text.clone()),
+            Box::new(status.clone()),
+            false,
+            true,
+            false,
+        );
+        ui.on_reasoning_delta("\x1b[2Jpensou\x1b[0m");
+        ui.on_text_delta("\x1b[31mvermelho\x1b[0m \x1b]0;t\x07ok");
+        ui.on_step_end();
+        ui.on_tool_call("shell \x1b[31mecho oi\x1b[0m");
+        ui.on_tool_result("shell", &ToolOutcome::ok("\x1b[32msaida\x1b[0m\u{0007}"));
+        ui.error("\x1b[31merro feio\x1b[0m");
+        ui.info("info \x1b[1Bnormal");
+
+        let t = text.text();
+        assert!(!t.contains('\x1b'), "{t:?}");
+        assert!(t.contains("vermelho ok"), "{t:?}");
+        let s = status.text();
+        assert!(!s.contains('\x1b'), "{s:?}");
+        assert!(!s.contains('\u{0007}'), "{s:?}");
+        assert!(s.contains("· pensando: pensou\n"), "{s:?}");
+        assert!(s.contains("● shell echo oi"), "{s:?}");
+        assert!(s.contains("saida"), "{s:?}");
+        assert!(s.contains("erro: erro feio"), "{s:?}");
+        assert!(s.contains("info normal"), "{s:?}");
+    }
+
+    #[test]
+    fn estilo_proprio_permanece_mas_escape_do_conteudo_some() {
+        let text = Sink::default();
+        let status = Sink::default();
+        let mut ui = TerminalUi::with_sinks(
+            Box::new(text.clone()),
+            Box::new(status.clone()),
+            false,
+            true,
+            true,
+        );
+        ui.on_tool_call("read a\u{1b}[31m.txt");
+        let s = status.text();
+        assert!(s.contains("\x1b[1m"), "negrito do próprio ui: {s:?}");
+        assert!(!s.contains("31m"), "escape do conteúdo deve sumir: {s:?}");
+        assert!(s.contains("read a.txt"), "{s:?}");
     }
 }

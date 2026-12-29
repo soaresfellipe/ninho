@@ -862,6 +862,7 @@ dependencies = [
  "clap",
  "glob",
  "ignore",
+ "libc",
  "regex",
  "reqwest",
  "rustyline",

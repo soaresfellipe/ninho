@@ -1,5 +1,7 @@
 //! Ferramentas locais do agente: read, write, edit, list/glob, grep e shell.
 
+use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -15,13 +17,22 @@ use ignore::WalkBuilder;
 use regex::RegexBuilder;
 use serde_json::{Value, json};
 
+use crate::sanitize::sanitize_terminal;
+
 const MAX_READ_LINES_DEFAULT: usize = 2000;
 const MAX_READ_LINES_HARD: usize = 5000;
 const MAX_LIST_ENTRIES: usize = 500;
 const MAX_GREP_MATCHES: usize = 200;
 const MAX_OUTPUT_CHARS: usize = 60_000;
 const MAX_GREP_FILE_BYTES: u64 = 2_000_000;
+const MAX_READ_FILE_BYTES: u64 = 2_000_000;
+const MAX_EDIT_FILE_BYTES: u64 = 2_000_000;
 const MAX_SHELL_TIMEOUT_SECS: u64 = 600;
+/// Limites da prévia de confirmação; o que for omitido é avisado explicitamente.
+const PREVIEW_MAX_LINES: usize = 40;
+const PREVIEW_MAX_LINE_CHARS: usize = 200;
+const PREVIEW_EXISTING_LINES: usize = 8;
+const PREVIEW_EDIT_CONTEXT: usize = 2;
 
 #[derive(Debug, Clone)]
 pub struct ToolContext {
@@ -173,10 +184,81 @@ pub fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
     out
 }
 
-/// Caminho relativo ao diretório de trabalho, com barras normais.
+/// Caminho relativo ao diretório de trabalho, com barras normais. O próprio
+/// diretório de trabalho aparece como `"."`.
 pub fn display_path(cwd: &Path, path: &Path) -> String {
     let rel = path.strip_prefix(cwd).unwrap_or(path);
-    rel.to_string_lossy().replace('\\', "/")
+    let shown = rel.to_string_lossy().replace('\\', "/");
+    if shown.is_empty() {
+        ".".to_string()
+    } else {
+        shown
+    }
+}
+
+/// Canonicaliza o caminho resolvendo links simbólicos e junções. Se o caminho
+/// ainda não existe, canonicaliza o ancestral existente mais próximo e
+/// reanexa o restante.
+fn canonicalize_lenient(path: &Path) -> PathBuf {
+    let mut suffix: Vec<OsString> = Vec::new();
+    let mut current = path.to_path_buf();
+    loop {
+        if let Ok(canonical) = fs::canonicalize(&current) {
+            let mut out = canonical;
+            for part in suffix.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match current.file_name() {
+            Some(name) => {
+                suffix.push(name.to_os_string());
+                match current.parent() {
+                    Some(parent) if parent != current => current = parent.to_path_buf(),
+                    _ => break,
+                }
+            }
+            None => break,
+        }
+    }
+    path.to_path_buf()
+}
+
+/// `true` quando o caminho resolvido fica dentro de `root` (já resolvido),
+/// considerando links simbólicos e junções.
+fn is_within_root(root: &Path, path: &Path) -> bool {
+    let canonical_root = canonicalize_lenient(root);
+    let canonical_path = canonicalize_lenient(path);
+    canonical_path.starts_with(&canonical_root)
+}
+
+/// `true` quando o caminho resolvido fica dentro do diretório de trabalho,
+/// considerando `..`, caminhos absolutos, links simbólicos e junções.
+pub fn is_within_cwd(cwd: &Path, resolved: &Path) -> bool {
+    is_within_root(cwd, resolved)
+}
+
+fn raw_tool_path(args: &Value) -> String {
+    args.get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(".")
+        .to_string()
+}
+
+/// Lista os caminhos que uma chamada de ferramenta de arquivo acessaria fora
+/// do diretório de trabalho. O agente usa isso para exigir confirmação.
+pub fn outside_cwd_paths(name: &str, args: &Value, cwd: &Path) -> Vec<String> {
+    if !matches!(name, "read" | "write" | "edit" | "list" | "grep") {
+        return Vec::new();
+    }
+    let raw = raw_tool_path(args);
+    let resolved = resolve_path(cwd, &raw);
+    if is_within_cwd(cwd, &resolved) {
+        return Vec::new();
+    }
+    vec![raw]
 }
 
 fn arg_str(args: &Value, key: &str) -> Result<String, ToolOutcome> {
@@ -248,6 +330,25 @@ fn tool_read(args: &Value, ctx: &ToolContext) -> ToolOutcome {
     };
     let path = resolve_path(&ctx.cwd, &raw_path);
     let shown = display_path(&ctx.cwd, &path);
+    if path.is_dir() {
+        return ToolOutcome::err(format!(
+            "{shown} é um diretório; use a ferramenta list para ver seu conteúdo."
+        ));
+    }
+    match fs::metadata(&path) {
+        Ok(meta) if meta.len() > MAX_READ_FILE_BYTES => {
+            return ToolOutcome::err(format!(
+                "{shown} é grande demais para read ({} bytes; limite de {MAX_READ_FILE_BYTES} bytes). \
+                 Use grep ou a ferramenta shell para inspecionar partes do arquivo.",
+                meta.len()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return ToolOutcome::err(format!("Arquivo não encontrado: {shown}"));
+        }
+        Err(e) => return ToolOutcome::err(format!("Não foi possível ler {shown}: {e}")),
+    }
     let bytes = match fs::read(&path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -255,11 +356,6 @@ fn tool_read(args: &Value, ctx: &ToolContext) -> ToolOutcome {
         }
         Err(e) => return ToolOutcome::err(format!("Não foi possível ler {shown}: {e}")),
     };
-    if path.is_dir() {
-        return ToolOutcome::err(format!(
-            "{shown} é um diretório; use a ferramenta list para ver seu conteúdo."
-        ));
-    }
     if bytes.contains(&0) {
         return ToolOutcome::err(format!(
             "{shown} parece ser um arquivo binário ({} bytes) e não pode ser lido como texto.",
@@ -286,7 +382,6 @@ fn tool_read(args: &Value, ctx: &ToolContext) -> ToolOutcome {
     let start = offset - 1;
     let end = (start + limit).min(total);
     let mut out = String::new();
-    use std::fmt::Write as _;
     for (i, line) in lines[start..end].iter().enumerate() {
         let line_no = start + i + 1;
         let clean = line.trim_end_matches('\r');
@@ -375,6 +470,24 @@ fn tool_edit(args: &Value, ctx: &ToolContext) -> ToolOutcome {
     if old_string == new_string {
         return ToolOutcome::err("old_string e new_string são iguais; nada a alterar.");
     }
+    if path.is_dir() {
+        return ToolOutcome::err(format!(
+            "{shown} é um diretório; informe o caminho de um arquivo."
+        ));
+    }
+    match fs::metadata(&path) {
+        Ok(meta) if meta.len() > MAX_EDIT_FILE_BYTES => {
+            return ToolOutcome::err(format!(
+                "{shown} é grande demais para edit ({} bytes; limite de {MAX_EDIT_FILE_BYTES} bytes).",
+                meta.len()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return ToolOutcome::err(format!("Arquivo não encontrado: {shown}"));
+        }
+        Err(e) => return ToolOutcome::err(format!("Não foi possível ler {shown}: {e}")),
+    }
     let bytes = match fs::read(&path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -385,21 +498,26 @@ fn tool_edit(args: &Value, ctx: &ToolContext) -> ToolOutcome {
     if bytes.contains(&0) {
         return ToolOutcome::err(format!("{shown} parece ser um arquivo binário."));
     }
-    let content = String::from_utf8_lossy(&bytes).into_owned();
-    let mut old = old_string.clone();
-    let mut new = new_string.clone();
-    let mut count = content.matches(old.as_str()).count();
-    if count == 0 && content.contains("\r\n") && !old.contains('\n') {
-        // old_string de uma linha só pode não bater com um arquivo com quebras CRLF.
-        let crlf_old = old.replace("\r\n", "\n").replace('\n', "\r\n");
-        let crlf_new = new.replace("\r\n", "\n").replace('\n', "\r\n");
-        let crlf_count = content.matches(crlf_old.as_str()).count();
-        if crlf_count > 0 {
-            old = crlf_old;
-            new = crlf_new;
-            count = crlf_count;
+    // Nunca reescreve o arquivo com perdas: se não for UTF-8 válido, recusa.
+    let original = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => {
+            return ToolOutcome::err(format!(
+                "{shown} não está em UTF-8 válido e não pode ser editado por edit sem risco de \
+                 corromper o conteúdo. Use write para reescrevê-lo por completo ou converta o arquivo antes."
+            ));
         }
-    }
+    };
+    let crlf = original.contains("\r\n");
+    // Compara e substitui com quebras LF; na gravação, restaura o CRLF do arquivo.
+    let content = if crlf {
+        original.replace("\r\n", "\n")
+    } else {
+        original
+    };
+    let old = old_string.replace("\r\n", "\n");
+    let new = new_string.replace("\r\n", "\n");
+    let count = content.matches(old.as_str()).count();
     if count == 0 {
         return ToolOutcome::err(format!(
             "Trecho não encontrado em {shown}. Confira o texto exato de old_string (inclusive espaços e quebras de linha) lendo o arquivo novamente."
@@ -414,6 +532,11 @@ fn tool_edit(args: &Value, ctx: &ToolContext) -> ToolOutcome {
         content.replace(old.as_str(), new.as_str())
     } else {
         content.replacen(old.as_str(), new.as_str(), 1)
+    };
+    let updated = if crlf {
+        updated.replace('\n', "\r\n")
+    } else {
+        updated
     };
     if let Err(e) = fs::write(&path, updated.as_bytes()) {
         return ToolOutcome::err(format!("Não foi possível escrever {shown}: {e}"));
@@ -434,23 +557,33 @@ fn tool_list(args: &Value, ctx: &ToolContext) -> ToolOutcome {
         ));
     }
     if let Some(pattern) = arg_opt_str(args, "pattern") {
+        let pattern_path = Path::new(&pattern);
+        if pattern_path.is_absolute()
+            || pattern_path.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            return ToolOutcome::err(format!(
+                "Padrão glob inválido \"{pattern}\": use um padrão relativo ao diretório consultado, sem \"..\" nem caminho absoluto."
+            ));
+        }
         let base_str = base.to_string_lossy().replace('\\', "/");
-        let full = if Path::new(&pattern).is_absolute() {
-            pattern.replace('\\', "/")
-        } else {
-            format!(
-                "{}/{}",
-                base_str.trim_end_matches('/'),
-                pattern.trim_start_matches('/')
-            )
-        };
+        let full = format!(
+            "{}/{}",
+            base_str.trim_end_matches('/'),
+            pattern.trim_start_matches('/')
+        );
         let entries = match glob::glob(&full) {
             Ok(paths) => paths,
             Err(e) => return ToolOutcome::err(format!("Padrão glob inválido \"{pattern}\": {e}")),
         };
         let mut found: Vec<String> = Vec::new();
         for entry in entries.flatten() {
-            if entry.is_file() {
+            // Não segue links para fora do diretório consultado.
+            if entry.is_file() && is_within_root(&base, &entry) {
                 found.push(display_path(&ctx.cwd, &entry));
             }
         }
@@ -568,9 +701,12 @@ fn tool_grep(args: &Value, ctx: &ToolContext) -> ToolOutcome {
     if root.is_file() {
         files.push(root.clone());
     } else {
-        let walker = WalkBuilder::new(&root).build();
+        // `require_git(false)`: o .gitignore vale mesmo fora de um repositório git.
+        let walker = WalkBuilder::new(&root).require_git(false).build();
         for entry in walker.flatten() {
-            if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            if entry.file_type().map(|t| t.is_file()).unwrap_or(false)
+                && is_within_root(&root, entry.path())
+            {
                 files.push(entry.path().to_path_buf());
             }
         }
@@ -668,6 +804,7 @@ fn build_shell_command(command: &str) -> Command {
     } else {
         cmd.arg(command);
     }
+    scrub_secret_env(&mut cmd);
     cmd
 }
 
@@ -675,7 +812,27 @@ fn build_shell_command(command: &str) -> Command {
 fn build_shell_command(command: &str) -> Command {
     let mut cmd = Command::new("sh");
     cmd.arg("-c").arg(command);
+    scrub_secret_env(&mut cmd);
     cmd
+}
+
+/// Nome de variável que nunca deve chegar aos comandos executados pelo shell.
+fn is_secret_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper == "MARITACA_API_KEY" || upper.starts_with("NINHO_")
+}
+
+/// Remove do processo filho a chave da API e as variáveis `NINHO_*`.
+fn scrub_secret_env(cmd: &mut Command) {
+    let names: Vec<OsString> = std::env::vars_os()
+        .map(|(k, _)| k)
+        .filter(|k| is_secret_env_name(&k.to_string_lossy()))
+        .collect();
+    for name in names {
+        cmd.env_remove(name);
+    }
+    // Garante a remoção mesmo que a variável não esteja no ambiente atual.
+    cmd.env_remove("MARITACA_API_KEY");
 }
 
 struct RawShellOutput {
@@ -685,12 +842,41 @@ struct RawShellOutput {
     timed_out: bool,
 }
 
+#[cfg(windows)]
+fn kill_process_tree(child: &mut std::process::Child) {
+    let pid = child.id().to_string();
+    // O shell gera descendentes (cmdlets, compiladores); taskkill /T encerra a árvore.
+    let _ = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &pid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+}
+
+#[cfg(unix)]
+fn kill_process_tree(child: &mut std::process::Child) {
+    let pid = child.id() as i32;
+    // O filho é líder do próprio grupo (process_group(0)); o pid negativo
+    // atinge o processo e todos os descendentes do grupo.
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
+    }
+    let _ = child.kill();
+}
+
 fn run_shell_raw(command: &str, cwd: &Path, timeout: Duration) -> Result<RawShellOutput, String> {
     let mut cmd = build_shell_command(command);
     cmd.current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("não foi possível iniciar o shell: {e}"))?;
@@ -724,14 +910,14 @@ fn run_shell_raw(command: &str, cwd: &Path, timeout: Duration) -> Result<RawShel
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     timed_out = true;
-                    let _ = child.kill();
+                    kill_process_tree(&mut child);
                     let _ = child.wait();
                     break;
                 }
                 thread::sleep(Duration::from_millis(20));
             }
             Err(e) => {
-                let _ = child.kill();
+                kill_process_tree(&mut child);
                 return Err(format!("erro ao aguardar o comando: {e}"));
             }
         }
@@ -852,43 +1038,160 @@ pub fn describe_call(name: &str, args: &Value, cwd: &Path) -> String {
     }
 }
 
-/// Prévia para o pedido de confirmação (write/edit/shell).
-pub fn preview_call(name: &str, args: &Value) -> String {
+fn push_preview_line(lines: &mut Vec<String>, prefix: &str, raw: &str) {
+    let clean = sanitize_terminal(raw);
+    let truncated = clean.chars().count() > PREVIEW_MAX_LINE_CHARS;
+    let shown = truncate_line(&clean, PREVIEW_MAX_LINE_CHARS);
+    if truncated {
+        lines.push(format!("{prefix} {shown} [linha truncada]"));
+    } else {
+        lines.push(format!("{prefix} {shown}"));
+    }
+}
+
+/// Mostra até `max_lines` linhas de um bloco e avisa explicitamente o que foi omitido.
+fn preview_block(lines: &mut Vec<String>, prefix: &str, text: &str, max_lines: usize) {
+    let all: Vec<&str> = text.lines().collect();
+    if all.is_empty() {
+        lines.push(format!("{prefix} (vazio)"));
+        return;
+    }
+    for line in all.iter().take(max_lines) {
+        push_preview_line(lines, prefix, line);
+    }
+    if all.len() > max_lines {
+        lines.push(format!(
+            "  … prévia truncada: {} linhas omitidas de {}",
+            all.len() - max_lines,
+            all.len()
+        ));
+    }
+}
+
+/// Contexto do arquivo atual ao redor do trecho que `edit` vai substituir.
+fn add_edit_context(lines: &mut Vec<String>, path: &Path, shown: &str, old: &str) {
+    let Ok(bytes) = fs::read(path) else { return };
+    if bytes.len() as u64 > MAX_EDIT_FILE_BYTES || bytes.contains(&0) {
+        lines.push(format!(
+            "  (conteúdo atual de {shown} não pôde ser exibido na prévia)"
+        ));
+        return;
+    }
+    let Ok(text) = String::from_utf8(bytes) else {
+        lines.push(format!(
+            "  (conteúdo atual de {shown} não está em UTF-8; edit será recusado)"
+        ));
+        return;
+    };
+    let content = if text.contains("\r\n") {
+        text.replace("\r\n", "\n")
+    } else {
+        text
+    };
+    let old_norm = old.replace("\r\n", "\n");
+    let old_lines = old_norm.lines().count().max(1);
+    let Some(pos) = content.find(&old_norm) else {
+        lines.push(format!(
+            "  (o trecho de old_string não foi encontrado em {shown})"
+        ));
+        return;
+    };
+    let file_lines: Vec<&str> = content.lines().collect();
+    let total = file_lines.len();
+    let start_line = content[..pos].matches('\n').count();
+    let first = start_line.saturating_sub(PREVIEW_EDIT_CONTEXT);
+    let last = (start_line + old_lines + PREVIEW_EDIT_CONTEXT).min(total);
+    lines.push(format!(
+        "  --- contexto atual de {shown} (linhas {}-{} de {total}) ---",
+        first + 1,
+        last
+    ));
+    for (idx, line) in file_lines.iter().enumerate().take(last).skip(first) {
+        push_preview_line(lines, &format!("  {:>4}|", idx + 1), line);
+    }
+    if first > 0 || last < total {
+        lines.push(format!(
+            "  … ({} linhas do arquivo fora da prévia)",
+            total - (last - first)
+        ));
+    }
+}
+
+/// Prévia para o pedido de confirmação (write/edit/shell e caminhos fora do projeto).
+pub fn preview_call(name: &str, args: &Value, cwd: &Path) -> String {
     let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
     let mut lines: Vec<String> = Vec::new();
     match name {
         "write" => {
-            let content = s("content");
-            let all: Vec<&str> = content.lines().collect();
-            for line in all.iter().take(10) {
-                lines.push(format!("+ {}", truncate_line(line, 160)));
+            let raw = raw_tool_path(args);
+            let path = resolve_path(cwd, &raw);
+            let shown = display_path(cwd, &path);
+            if !is_within_cwd(cwd, &path) {
+                lines.push(format!(
+                    "⚠ ATENÇÃO: caminho FORA do diretório do projeto: {raw}"
+                ));
             }
-            if all.len() > 10 {
-                lines.push(format!("  … ({} linhas no total)", all.len()));
+            if path.is_file() {
+                let meta = fs::metadata(&path);
+                let total_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                let current = fs::read(&path).ok();
+                let text = current
+                    .as_ref()
+                    .map(|b| String::from_utf8_lossy(b).into_owned());
+                let total_lines = text.as_deref().map(|t| t.lines().count()).unwrap_or(0);
+                lines.push(format!(
+                    "⚠ O arquivo {shown} já existe ({total_bytes} bytes, {total_lines} linhas) e será SOBRESCRITO por completo."
+                ));
+                match text {
+                    Some(t) => {
+                        let all: Vec<&str> = t.lines().collect();
+                        if all.is_empty() {
+                            lines.push("  (arquivo atual vazio)".to_string());
+                        } else {
+                            lines.push("  --- conteúdo atual (início) ---".to_string());
+                            for line in all.iter().take(PREVIEW_EXISTING_LINES) {
+                                push_preview_line(&mut lines, "  -", line);
+                            }
+                            if all.len() > PREVIEW_EXISTING_LINES {
+                                lines.push(format!(
+                                    "  … ({} linhas atuais omitidas de {})",
+                                    all.len() - PREVIEW_EXISTING_LINES,
+                                    all.len()
+                                ));
+                            }
+                        }
+                    }
+                    None => lines.push("  (não foi possível ler o conteúdo atual)".to_string()),
+                }
             }
-            if content.is_empty() {
-                lines.push("  (arquivo vazio)".to_string());
-            }
+            lines.push("  --- conteúdo novo ---".to_string());
+            preview_block(&mut lines, "+", s("content"), PREVIEW_MAX_LINES);
         }
         "edit" => {
-            for line in s("old_string").lines().take(8) {
-                lines.push(format!("- {}", truncate_line(line, 160)));
+            let raw = raw_tool_path(args);
+            let path = resolve_path(cwd, &raw);
+            let shown = display_path(cwd, &path);
+            if !is_within_cwd(cwd, &path) {
+                lines.push(format!(
+                    "⚠ ATENÇÃO: caminho FORA do diretório do projeto: {raw}"
+                ));
             }
-            for line in s("new_string").lines().take(8) {
-                lines.push(format!("+ {}", truncate_line(line, 160)));
-            }
+            add_edit_context(&mut lines, &path, &shown, s("old_string"));
+            preview_block(&mut lines, "-", s("old_string"), PREVIEW_MAX_LINES);
+            preview_block(&mut lines, "+", s("new_string"), PREVIEW_MAX_LINES);
         }
         "shell" => {
-            let command = s("command");
-            let all: Vec<&str> = command.lines().collect();
-            for line in all.iter().take(8) {
-                lines.push(format!("$ {}", truncate_line(line, 160)));
-            }
-            if all.len() > 8 {
-                lines.push(format!("  … ({} linhas no total)", all.len()));
+            preview_block(&mut lines, "$", s("command"), PREVIEW_MAX_LINES);
+        }
+        _ => {
+            // read/list/grep fora do projeto: só o cabeçalho de atenção.
+            if !is_mutating_tool(name) {
+                let raw = raw_tool_path(args);
+                lines.push(format!(
+                    "⚠ ATENÇÃO: caminho FORA do diretório do projeto: {raw}"
+                ));
             }
         }
-        _ => {}
     }
     lines.join("\n")
 }
@@ -1220,20 +1523,26 @@ mod tests {
 
     #[test]
     fn preview_e_descricao_das_chamadas() {
-        let cwd = Path::new("/proj");
+        let (_dir, ctx) = setup();
+        let cwd = ctx.cwd.as_path();
         let desc = describe_call("shell", &json!({"command": "cargo test\ncargo build"}), cwd);
         assert_eq!(desc, "shell cargo test");
-        let prev = preview_call("shell", &json!({"command": "cargo test\ncargo build"}));
+        let prev = preview_call("shell", &json!({"command": "cargo test\ncargo build"}), cwd);
         assert!(prev.contains("$ cargo test\n$ cargo build"));
 
         let prev = preview_call(
             "edit",
             &json!({"path": "a.rs", "old_string": "velho", "new_string": "novo"}),
+            cwd,
         );
         assert!(prev.contains("- velho"));
         assert!(prev.contains("+ novo"));
 
-        let prev = preview_call("write", &json!({"path": "a.txt", "content": "um\ndois"}));
+        let prev = preview_call(
+            "write",
+            &json!({"path": "a.txt", "content": "um\ndois"}),
+            cwd,
+        );
         assert!(prev.contains("+ um"));
         assert!(prev.contains("+ dois"));
 
@@ -1241,9 +1550,15 @@ mod tests {
             describe_call("read", &json!({"path": "./src/main.rs"}), cwd),
             "read src/main.rs"
         );
+        // Caminho fora do diretório de trabalho aparece como está.
+        let expected_abs = if cfg!(windows) {
+            "read C:/proj/src/main.rs"
+        } else {
+            "read /proj/src/main.rs"
+        };
         assert_eq!(
             describe_call("read", &json!({"path": "/proj/src/main.rs"}), cwd),
-            "read src/main.rs"
+            expected_abs
         );
         assert_eq!(
             describe_call("grep", &json!({"pattern": "fn main", "path": "src"}), cwd),
@@ -1252,6 +1567,446 @@ mod tests {
         assert_eq!(
             describe_call("list", &json!({"pattern": "*.md"}), cwd),
             "list . *.md"
+        );
+        assert_eq!(
+            display_path(cwd, cwd),
+            ".",
+            "o próprio diretório de trabalho aparece como ponto"
+        );
+    }
+
+    #[cfg(windows)]
+    fn make_dir_link(target: &Path, link: &Path) -> bool {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new("cmd");
+        cmd.arg("/C").raw_arg(format!(
+            "mklink /J \"{}\" \"{}\"",
+            link.display(),
+            target.display()
+        ));
+        cmd.status().map(|s| s.success()).unwrap_or(false)
+    }
+
+    #[cfg(unix)]
+    fn make_dir_link(target: &Path, link: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    #[test]
+    fn caminhos_fora_do_cwd_sao_detectados_por_ponto_ponto_absoluto_e_link() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("proj");
+        fs::create_dir_all(cwd.join("sub")).unwrap();
+        fs::write(cwd.join("dentro.txt"), "ok").unwrap();
+        fs::write(root.path().join("fora.txt"), "segredo").unwrap();
+        let fora_dir = root.path().join("fora_dir");
+        fs::create_dir_all(&fora_dir).unwrap();
+        fs::write(fora_dir.join("alvo.txt"), "x").unwrap();
+        assert!(
+            make_dir_link(&fora_dir, &cwd.join("atalho")),
+            "não foi possível criar o link de teste"
+        );
+
+        // dentro do cwd: nada a confirmar
+        assert!(outside_cwd_paths("read", &json!({"path": "dentro.txt"}), &cwd).is_empty());
+        assert!(
+            outside_cwd_paths("read", &json!({"path": "./sub/../dentro.txt"}), &cwd).is_empty()
+        );
+        assert!(outside_cwd_paths("list", &json!({}), &cwd).is_empty());
+        assert!(outside_cwd_paths("list", &json!({"path": "."}), &cwd).is_empty());
+        assert!(outside_cwd_paths("grep", &json!({"pattern": "x"}), &cwd).is_empty());
+        assert!(outside_cwd_paths("shell", &json!({"command": "pwd"}), &cwd).is_empty());
+
+        // ".."
+        assert_eq!(
+            outside_cwd_paths("read", &json!({"path": "../fora.txt"}), &cwd),
+            vec!["../fora.txt".to_string()]
+        );
+        assert_eq!(
+            outside_cwd_paths(
+                "write",
+                &json!({"path": "../novo.txt", "content": "x"}),
+                &cwd
+            ),
+            vec!["../novo.txt".to_string()]
+        );
+        assert_eq!(
+            outside_cwd_paths("edit", &json!({"path": "sub/../../fora.txt"}), &cwd),
+            vec!["sub/../../fora.txt".to_string()]
+        );
+        assert_eq!(
+            outside_cwd_paths("grep", &json!({"pattern": "x", "path": ".."}), &cwd),
+            vec!["..".to_string()]
+        );
+
+        // caminho absoluto
+        let abs = root.path().join("fora.txt");
+        assert_eq!(
+            outside_cwd_paths("read", &json!({"path": abs.display().to_string()}), &cwd),
+            vec![abs.display().to_string()]
+        );
+        let abs_dir = root.path().display().to_string();
+        assert_eq!(
+            outside_cwd_paths("list", &json!({"path": abs_dir}), &cwd),
+            vec![root.path().display().to_string()]
+        );
+
+        // link simbólico/junção dentro do cwd apontando para fora
+        assert_eq!(
+            outside_cwd_paths("read", &json!({"path": "atalho/alvo.txt"}), &cwd),
+            vec!["atalho/alvo.txt".to_string()]
+        );
+        assert_eq!(
+            outside_cwd_paths(
+                "write",
+                &json!({"path": "atalho/novo.txt", "content": "x"}),
+                &cwd
+            ),
+            vec!["atalho/novo.txt".to_string()]
+        );
+        assert_eq!(
+            outside_cwd_paths("list", &json!({"path": "atalho"}), &cwd),
+            vec!["atalho".to_string()]
+        );
+
+        // dentro, de verdade, não é sinalizado
+        assert!(is_within_cwd(&cwd, &cwd.join("dentro.txt")));
+        assert!(!is_within_cwd(&cwd, &root.path().join("fora.txt")));
+        assert!(!is_within_cwd(&cwd, &cwd.join("atalho/alvo.txt")));
+    }
+
+    #[test]
+    fn read_de_diretorio_da_erro_claro_com_caminho() {
+        let (dir, ctx) = setup();
+        fs::create_dir_all(dir.path().join("pasta")).unwrap();
+        let res = execute_tool("read", &json!({"path": "pasta"}), &ctx);
+        assert!(!res.success);
+        assert!(
+            res.content.contains("pasta é um diretório"),
+            "{}",
+            res.content
+        );
+        assert!(res.content.contains("list"), "{}", res.content);
+        assert!(!res.content.contains("Não foi possível ler"));
+
+        let res = execute_tool("read", &json!({"path": "."}), &ctx);
+        assert!(!res.success);
+        assert!(
+            res.content.starts_with(". é um diretório"),
+            "{}",
+            res.content
+        );
+    }
+
+    #[test]
+    fn read_e_edit_recusam_arquivos_grandes_demais() {
+        let (dir, ctx) = setup();
+        let big = vec![b'a'; (MAX_READ_FILE_BYTES + 1) as usize];
+        fs::write(dir.path().join("grande.txt"), &big).unwrap();
+        let res = execute_tool("read", &json!({"path": "grande.txt"}), &ctx);
+        assert!(!res.success);
+        assert!(res.content.contains("grande demais"), "{}", res.content);
+        assert!(res.content.contains("limite"), "{}", res.content);
+
+        let res = execute_tool(
+            "edit",
+            &json!({"path": "grande.txt", "old_string": "a", "new_string": "b"}),
+            &ctx,
+        );
+        assert!(!res.success);
+        assert!(res.content.contains("grande demais"), "{}", res.content);
+    }
+
+    #[test]
+    fn edit_recusa_arquivo_nao_utf8_sem_corromper() {
+        let (dir, ctx) = setup();
+        let original: &[u8] = b"a\xe7\xe3o com latin-1\n";
+        fs::write(dir.path().join("latin.txt"), original).unwrap();
+        let res = execute_tool(
+            "edit",
+            &json!({"path": "latin.txt", "old_string": "a", "new_string": "b"}),
+            &ctx,
+        );
+        assert!(!res.success);
+        assert!(res.content.contains("UTF-8"), "{}", res.content);
+        assert_eq!(
+            fs::read(dir.path().join("latin.txt")).unwrap(),
+            original,
+            "o arquivo não pode ser reescrito com perdas"
+        );
+    }
+
+    #[test]
+    fn edit_multilinha_preserva_crlf() {
+        let (dir, ctx) = setup();
+        fs::write(
+            dir.path().join("win.txt"),
+            "linha1\r\nlinha2\r\nlinha3\r\nlinha4\r\n",
+        )
+        .unwrap();
+        // old_string com quebras LF (como o modelo costuma enviar)
+        let res = execute_tool(
+            "edit",
+            &json!({
+                "path": "win.txt",
+                "old_string": "linha2\nlinha3",
+                "new_string": "A\nB\nC"
+            }),
+            &ctx,
+        );
+        assert!(res.success, "{}", res.content);
+        let bytes = fs::read(dir.path().join("win.txt")).unwrap();
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            "linha1\r\nA\r\nB\r\nC\r\nlinha4\r\n"
+        );
+
+        // old_string com CRLF também funciona
+        let res = execute_tool(
+            "edit",
+            &json!({
+                "path": "win.txt",
+                "old_string": "A\r\nB",
+                "new_string": "X\r\nY"
+            }),
+            &ctx,
+        );
+        assert!(res.success, "{}", res.content);
+        let content = fs::read_to_string(dir.path().join("win.txt")).unwrap();
+        assert_eq!(content, "linha1\r\nX\r\nY\r\nC\r\nlinha4\r\n");
+    }
+
+    #[test]
+    fn grep_respeita_gitignore_mesmo_sem_repositorio_git() {
+        let (dir, ctx) = setup();
+        fs::write(dir.path().join(".gitignore"), "ignorado.txt\n").unwrap();
+        fs::write(dir.path().join("ignorado.txt"), "agulha aqui\n").unwrap();
+        fs::write(dir.path().join("visivel.txt"), "agulha aqui\n").unwrap();
+        assert!(!dir.path().join(".git").exists());
+
+        let res = execute_tool("grep", &json!({"pattern": "agulha"}), &ctx);
+        assert!(res.success, "{}", res.content);
+        assert!(res.content.contains("visivel.txt"), "{}", res.content);
+        assert!(!res.content.contains("ignorado.txt"), "{}", res.content);
+    }
+
+    #[test]
+    fn list_recusa_padrao_que_sai_do_diretorio() {
+        let (dir, ctx) = setup();
+        fs::write(dir.path().join("a.txt"), "x").unwrap();
+        let res = execute_tool("list", &json!({"pattern": "../*"}), &ctx);
+        assert!(!res.success);
+        assert!(
+            res.content.contains("Padrão glob inválido"),
+            "{}",
+            res.content
+        );
+
+        let abs_pattern = dir.path().join("*.txt").display().to_string();
+        let res = execute_tool("list", &json!({"pattern": abs_pattern}), &ctx);
+        assert!(!res.success);
+        assert!(
+            res.content.contains("Padrão glob inválido"),
+            "{}",
+            res.content
+        );
+    }
+
+    #[test]
+    fn preview_de_write_avisa_sobrescrita_e_mostra_conteudo_atual() {
+        let (dir, ctx) = setup();
+        fs::write(
+            dir.path().join("existente.txt"),
+            "linha atual 1\nlinha atual 2\n",
+        )
+        .unwrap();
+        let prev = preview_call(
+            "write",
+            &json!({"path": "existente.txt", "content": "conteúdo novo"}),
+            &ctx.cwd,
+        );
+        assert!(prev.contains("já existe"), "{prev}");
+        assert!(prev.contains("SOBRESCRITO"), "{prev}");
+        assert!(prev.contains("- linha atual 1"), "{prev}");
+        assert!(prev.contains("- linha atual 2"), "{prev}");
+        assert!(prev.contains("+ conteúdo novo"), "{prev}");
+
+        let prev = preview_call(
+            "write",
+            &json!({"path": "novo.txt", "content": "conteúdo novo"}),
+            &ctx.cwd,
+        );
+        assert!(!prev.contains("SOBRESCRITO"), "{prev}");
+    }
+
+    #[test]
+    fn preview_avisa_quando_trunca_linhas() {
+        let (dir, ctx) = setup();
+        let existing: String = (1..=20).map(|i| format!("atual {i}\n")).collect();
+        fs::write(dir.path().join("a.txt"), &existing).unwrap();
+        let prev = preview_call("write", &json!({"path": "a.txt", "content": "x"}), &ctx.cwd);
+        assert!(prev.contains("linhas atuais omitidas de 20"), "{prev}");
+
+        let many: Vec<String> = (1..=60).map(|i| format!("nova {i}")).collect();
+        let prev = preview_call(
+            "write",
+            &json!({"path": "novo.txt", "content": many.join("\n")}),
+            &ctx.cwd,
+        );
+        assert!(prev.contains("+ nova 1\n"), "{prev}");
+        assert!(
+            prev.contains("prévia truncada: 20 linhas omitidas de 60"),
+            "{prev}"
+        );
+        assert!(!prev.contains("+ nova 60"));
+
+        let command: Vec<String> = (1..=50).map(|i| format!("echo {i}")).collect();
+        let prev = preview_call("shell", &json!({"command": command.join("\n")}), &ctx.cwd);
+        assert!(prev.contains("$ echo 1\n"), "{prev}");
+        assert!(
+            prev.contains("prévia truncada: 10 linhas omitidas de 50"),
+            "{prev}"
+        );
+
+        let prev = preview_call(
+            "edit",
+            &json!({"path": "a.txt", "old_string": many.join("\n"), "new_string": "y"}),
+            &ctx.cwd,
+        );
+        assert!(
+            prev.contains("prévia truncada: 20 linhas omitidas de 60"),
+            "{prev}"
+        );
+    }
+
+    #[test]
+    fn preview_de_edit_mostra_contexto_e_linhas_fora_da_previa() {
+        let (dir, ctx) = setup();
+        let file: String = (1..=30).map(|i| format!("linha {i}\n")).collect();
+        fs::write(dir.path().join("ctx.txt"), file).unwrap();
+        let prev = preview_call(
+            "edit",
+            &json!({"path": "ctx.txt", "old_string": "linha 15", "new_string": "LINHA 15"}),
+            &ctx.cwd,
+        );
+        assert!(prev.contains("contexto atual de ctx.txt"), "{prev}");
+        assert!(prev.contains("  13| linha 13"), "{prev}");
+        assert!(prev.contains("  15| linha 15"), "{prev}");
+        assert!(prev.contains("  17| linha 17"), "{prev}");
+        assert!(!prev.contains("  18| linha 18"), "{prev}");
+        assert!(prev.contains("- linha 15"), "{prev}");
+        assert!(prev.contains("+ LINHA 15"), "{prev}");
+        assert!(prev.contains("linhas do arquivo fora da prévia"), "{prev}");
+    }
+
+    #[test]
+    fn preview_para_caminho_fora_do_cwd_avisa() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("proj");
+        fs::create_dir_all(&cwd).unwrap();
+        let outside = root.path().join("fora.txt");
+        fs::write(&outside, "conteúdo fora\n").unwrap();
+        let raw = "../fora.txt";
+
+        let prev = preview_call("write", &json!({"path": raw, "content": "x"}), &cwd);
+        assert!(prev.contains("FORA do diretório do projeto"), "{prev}");
+        assert!(prev.contains(raw), "{prev}");
+        assert!(prev.contains("- conteúdo fora"), "{prev}");
+
+        let prev = preview_call(
+            "edit",
+            &json!({"path": raw, "old_string": "fora", "new_string": "dentro"}),
+            &cwd,
+        );
+        assert!(prev.contains("FORA do diretório do projeto"), "{prev}");
+
+        let prev = preview_call("read", &json!({"path": raw}), &cwd);
+        assert!(prev.contains("FORA do diretório do projeto"), "{prev}");
+        assert!(prev.contains(raw), "{prev}");
+    }
+
+    #[test]
+    fn preview_sanitiza_escape_e_avisa_linha_cortada() {
+        let (_dir, ctx) = setup();
+        let long_line = "a".repeat(PREVIEW_MAX_LINE_CHARS + 50);
+        let prev = preview_call(
+            "write",
+            &json!({"path": "a.txt", "content": format!("\x1b[31mvermelho\x1b[0m\n{long_line}")}),
+            &ctx.cwd,
+        );
+        assert!(
+            !prev.contains('\x1b'),
+            "prévia não pode conter ESC: {prev:?}"
+        );
+        assert!(prev.contains("+ vermelho"), "{prev}");
+        assert!(prev.contains("[linha truncada]"), "{prev}");
+
+        let prev = preview_call(
+            "shell",
+            &json!({"command": "echo \x1b[2Japagou\u{0007}"}),
+            &ctx.cwd,
+        );
+        assert!(!prev.contains('\x1b'), "{prev:?}");
+        assert!(!prev.contains('\u{0007}'), "{prev:?}");
+        assert!(prev.contains("echo apagou"), "{prev}");
+    }
+
+    #[test]
+    fn nomes_de_variaveis_secretas_sao_reconhecidos() {
+        assert!(is_secret_env_name("MARITACA_API_KEY"));
+        assert!(is_secret_env_name("maritaca_api_key"));
+        assert!(is_secret_env_name("NINHO_BASE_URL"));
+        assert!(is_secret_env_name("ninho_api_key"));
+        assert!(is_secret_env_name("NINHO_CONFIG"));
+        assert!(!is_secret_env_name("PATH"));
+        assert!(!is_secret_env_name("HOME"));
+        assert!(!is_secret_env_name("NINHO"));
+    }
+
+    #[test]
+    fn shell_sempre_remove_a_chave_da_api_do_ambiente() {
+        let cmd = build_shell_command("echo ok");
+        let removed: Vec<&std::ffi::OsStr> = cmd
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k)
+            .collect();
+        assert!(
+            removed
+                .iter()
+                .any(|k| k.to_string_lossy().eq_ignore_ascii_case("MARITACA_API_KEY")),
+            "{removed:?}"
+        );
+        // Nenhuma variável NINHO_* do ambiente atual pode passar pelo filtro.
+        for (k, v) in cmd.get_envs() {
+            if let Some(value) = v {
+                let name = k.to_string_lossy();
+                assert!(!is_secret_env_name(&name), "{name} = {value:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn shell_timeout_encerra_arvore_de_processos() {
+        let (dir, ctx) = setup();
+        let marker = dir.path().join("neto.txt");
+        #[cfg(windows)]
+        let cmd = "Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 3; Set-Content -Path neto.txt -Value vivo' -WindowStyle Hidden; Start-Sleep -Seconds 30";
+        #[cfg(not(windows))]
+        let cmd = "(sleep 3; echo vivo > neto.txt) & sleep 30";
+
+        let start = Instant::now();
+        let res = execute_tool("shell", &json!({"command": cmd, "timeout_secs": 2}), &ctx);
+        assert!(!res.success);
+        assert!(res.content.contains("tempo esgotado"), "{}", res.content);
+        assert!(start.elapsed() < Duration::from_secs(8));
+
+        // O processo neto tentaria escrever o marcador ~3 s após o início.
+        thread::sleep(Duration::from_millis(4500));
+        assert!(
+            !marker.exists(),
+            "o processo neto sobreviveu ao timeout e escreveu {}",
+            marker.display()
         );
     }
 }

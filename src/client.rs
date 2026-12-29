@@ -98,6 +98,7 @@ pub enum ClientError {
         message: String,
     },
     Protocol(String),
+    InvalidConfig(String),
 }
 
 impl fmt::Display for ClientError {
@@ -178,6 +179,10 @@ impl fmt::Display for ClientError {
             ClientError::Protocol(message) => {
                 write!(f, "Resposta inesperada da API da Maritaca: {message}")
             }
+            ClientError::InvalidConfig(message) => write!(
+                f,
+                "Configuração inválida para a API da Maritaca: {message}. Confira --base-url, NINHO_BASE_URL e a chave (sem quebras de linha)."
+            ),
         }
     }
 }
@@ -399,7 +404,14 @@ impl LlmClient for MaritacaClient {
                     });
                 }
                 Err(err) => {
-                    if attempt < self.retry.max_retries {
+                    // Erros de construção (URL malformada, header inválido, chave com
+                    // quebra de linha) não são transitórios: falham na hora com uma
+                    // mensagem de configuração, sem repetir.
+                    if err.is_builder() {
+                        return Err(ClientError::InvalidConfig(describe_transport_error(&err)));
+                    }
+                    let transient = err.is_timeout() || err.is_connect();
+                    if transient && attempt < self.retry.max_retries {
                         let delay = self.delay_for(attempt, None);
                         attempt += 1;
                         std::thread::sleep(delay);
@@ -443,6 +455,7 @@ impl MaritacaClient {
                 .map_err(|e| ClientError::Protocol(format!("JSON inválido na resposta: {e}")))?;
             let mut state = StreamState::default();
             state.apply_response_object(&value, on_event)?;
+            state.completed = true;
             return state.finish();
         }
 
@@ -640,13 +653,18 @@ impl StreamState {
     }
 
     fn finish(self) -> Result<Completion, ClientError> {
+        if !self.completed {
+            return Err(ClientError::Protocol(
+                "o stream terminou antes de response.completed; a resposta foi interrompida e pode estar incompleta".to_string(),
+            ));
+        }
         let mut output = self.output;
         if output.is_empty() && !self.done_items.is_empty() {
             output = self.done_items.into_values().collect();
         }
         if output.is_empty() && self.text.is_empty() {
             return Err(ClientError::Protocol(
-                "o stream terminou sem resposta (evento response.completed não recebido)"
+                "o stream terminou sem resposta (evento response.completed sem conteúdo)"
                     .to_string(),
             ));
         }
@@ -662,12 +680,6 @@ impl StreamState {
         } else {
             self.text
         };
-        if !self.completed && self.usage == TokenUsage::default() && text.is_empty() {
-            return Err(ClientError::Protocol(
-                "o stream terminou sem resposta (evento response.completed não recebido)"
-                    .to_string(),
-            ));
-        }
         Ok(Completion {
             output,
             text,
@@ -1182,6 +1194,89 @@ mod tests {
         };
         assert_eq!(err, ClientError::MissingApiKey);
         assert!(err.to_string().contains("MARITACA_API_KEY"));
+    }
+
+    #[test]
+    fn stream_interrompido_sem_completed_vira_erro() {
+        // Dois deltas de texto e EOF, sem response.completed nem [DONE].
+        let sse = sse_body(&[
+            (
+                "response.output_text.delta",
+                r#"{"type":"response.output_text.delta","delta":"Texto parcial "}"#,
+            ),
+            (
+                "response.output_text.delta",
+                r#"{"type":"response.output_text.delta","delta":"cortado no meio"}"#,
+            ),
+        ]);
+        let server = MockServer::start(vec![(
+            200,
+            vec![("Content-Type", "text/event-stream".to_string())],
+            sse,
+        )]);
+        let client = fast_client(&server.base_url());
+        let mut text = String::new();
+        let err = client
+            .stream_response(&sample_request(), &mut |ev| {
+                if let StreamEvent::TextDelta(t) = ev {
+                    text.push_str(t);
+                }
+            })
+            .unwrap_err();
+        assert!(matches!(err, ClientError::Protocol(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("response.completed"), "{msg}");
+        assert!(msg.contains("interrompida"), "{msg}");
+        // Os deltas já emitidos continuam tendo sido mostrados ao usuário.
+        assert_eq!(text, "Texto parcial cortado no meio");
+    }
+
+    #[test]
+    fn done_sem_completed_tambem_vira_erro() {
+        let sse = sse_body(&[
+            (
+                "response.output_text.delta",
+                r#"{"type":"response.output_text.delta","delta":"oi"}"#,
+            ),
+            ("done", "[DONE]"),
+        ]);
+        let server = MockServer::start(vec![(
+            200,
+            vec![("Content-Type", "text/event-stream".to_string())],
+            sse,
+        )]);
+        let client = fast_client(&server.base_url());
+        let err = client
+            .stream_response(&sample_request(), &mut |_| {})
+            .unwrap_err();
+        assert!(matches!(err, ClientError::Protocol(_)), "{err:?}");
+    }
+
+    #[test]
+    fn url_invalida_nao_repete_e_retorna_erro_de_configuracao() {
+        let client = MaritacaClient::new(
+            "nao-e-url",
+            "k",
+            RetryPolicy {
+                max_retries: 3,
+                base_delay: Duration::from_secs(5),
+                max_delay: Duration::from_secs(30),
+            },
+        )
+        .unwrap();
+        let start = std::time::Instant::now();
+        let err = client
+            .stream_response(&sample_request(), &mut |_| {})
+            .unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "não deveria repetir com backoff: {:?}",
+            start.elapsed()
+        );
+        assert!(matches!(err, ClientError::InvalidConfig(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("Configuração inválida"), "{msg}");
+        assert!(msg.contains("base-url"), "{msg}");
     }
 
     #[test]

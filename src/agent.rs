@@ -14,8 +14,8 @@ use crate::client::{
 use crate::config::{Config, ReasoningEffort};
 use crate::instructions::{build_instructions, load_agents_instructions};
 use crate::tools::{
-    ToolContext, ToolOutcome, describe_call, execute_tool, is_mutating_tool, preview_call,
-    tool_definitions,
+    ToolContext, ToolOutcome, describe_call, execute_tool, is_mutating_tool, outside_cwd_paths,
+    preview_call, tool_definitions,
 };
 use crate::usage::{TokenUsage, pricing_for};
 
@@ -325,17 +325,37 @@ impl Agent {
         let description = describe_call(&call.name, &args, &self.config.cwd);
         ui.on_tool_call(&description);
 
-        if is_mutating_tool(&call.name) && !self.config.auto_approve {
+        // Ferramentas mutantes sempre pedem confirmação; ferramentas de arquivo
+        // também pedem quando o caminho resolvido sai do diretório de trabalho.
+        let outside = outside_cwd_paths(&call.name, &args, &self.config.cwd);
+        let needs_approval = is_mutating_tool(&call.name) || !outside.is_empty();
+        if needs_approval && !self.config.auto_approve {
             if !ui.can_prompt() {
-                let outcome = ToolOutcome::err(format!(
-                    "Ação bloqueada: a ferramenta {} precisa de confirmação, mas não há terminal interativo. \
-                     Use --auto (ou defina NINHO_AUTO_APPROVE=1) para liberar write, edit e shell.",
-                    call.name
-                ));
+                let outcome = if !outside.is_empty() {
+                    ToolOutcome::err(format!(
+                        "Ação bloqueada: {} acessaria um caminho fora do diretório do projeto ({}) e não há \
+                         terminal interativo para pedir confirmação. Use --auto (ou defina NINHO_AUTO_APPROVE=1) \
+                         para permitir, ou restrinja o acesso ao diretório do projeto.",
+                        call.name,
+                        outside.join(", ")
+                    ))
+                } else {
+                    ToolOutcome::err(format!(
+                        "Ação bloqueada: a ferramenta {} precisa de confirmação, mas não há terminal interativo. \
+                         Use --auto (ou defina NINHO_AUTO_APPROVE=1) para liberar write, edit e shell.",
+                        call.name
+                    ))
+                };
                 ui.on_tool_result(&call.name, &outcome);
                 return outcome;
             }
-            let preview = preview_call(&call.name, &args);
+            let mut preview = preview_call(&call.name, &args, &self.config.cwd);
+            if !outside.is_empty() && !preview.contains("FORA do diretório do projeto") {
+                preview = format!(
+                    "⚠ ATENÇÃO: caminho FORA do diretório do projeto: {}\n{preview}",
+                    outside.join(", ")
+                );
+            }
             match ui.approve(&call.name, &description, &preview) {
                 ApprovalDecision::Allow => {}
                 ApprovalDecision::AlwaysAllow => self.config.auto_approve = true,
@@ -1084,5 +1104,219 @@ mod tests {
         let result = agent.run_turn("oi", &mut ui).unwrap();
         assert_eq!(ui.incomplete, 1);
         assert_eq!(result.text, "texto cortado");
+    }
+
+    /// Cria `raiz/proj` (cwd do agente) e `raiz/fora.txt` (fora do projeto).
+    fn fora_do_projeto() -> (tempfile::TempDir, PathBuf, String) {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("proj");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(root.path().join("fora.txt"), "segredo fora do projeto\n").unwrap();
+        (root, cwd, "segredo fora do projeto".to_string())
+    }
+
+    fn run_read_outside(
+        cwd: &std::path::Path,
+        path_arg: &str,
+        can_prompt: bool,
+        auto_approve: bool,
+        approvals: Vec<ApprovalDecision>,
+    ) -> (TestUi, Vec<(String, bool, String)>, std::path::PathBuf) {
+        let args = json!({"path": path_arg}).to_string();
+        let client = ScriptedClient::new(vec![
+            Ok(call_completion(vec![("c1", "read", &args)], false)),
+            Ok(message_completion("fim", 100, 10)),
+        ]);
+        let mut cfg = agent_config(cwd);
+        cfg.auto_approve = auto_approve;
+        let mut agent = Agent::new(Box::new(client), cfg);
+        let mut ui = TestUi::new(can_prompt);
+        for decision in approvals {
+            ui.approvals.push_back(decision);
+        }
+        agent.run_turn("leia", &mut ui).unwrap();
+        let results = ui.tool_results.clone();
+        (ui, results, cwd.to_path_buf())
+    }
+
+    #[test]
+    fn leitura_fora_do_cwd_pede_confirmacao_com_aviso_explicito() {
+        let (root, cwd, segredo) = fora_do_projeto();
+        let _ = root;
+        // ".." relativo
+        let (ui, results, _) = run_read_outside(
+            &cwd,
+            "../fora.txt",
+            true,
+            false,
+            vec![ApprovalDecision::Allow],
+        );
+        assert_eq!(ui.approval_requests.len(), 1, "{:?}", ui.approval_requests);
+        assert_eq!(ui.approval_requests[0].0, "read");
+        assert!(ui.approval_requests[0].1.contains("fora.txt"));
+        assert!(
+            ui.approval_requests[0].2.contains("../fora.txt"),
+            "prévia deve mostrar o caminho pedido: {}",
+            ui.approval_requests[0].2
+        );
+        assert!(
+            ui.approval_requests[0]
+                .2
+                .contains("FORA do diretório do projeto"),
+            "prévia deve avisar: {}",
+            ui.approval_requests[0].2
+        );
+        assert!(
+            results[0].1,
+            "após permitir, a leitura ocorre: {}",
+            results[0].2
+        );
+        assert!(results[0].2.contains(&segredo));
+
+        // caminho absoluto
+        let abs = root.path().join("fora.txt").display().to_string();
+        let (ui, results, _) =
+            run_read_outside(&cwd, &abs, true, false, vec![ApprovalDecision::Deny]);
+        assert_eq!(ui.approval_requests.len(), 1);
+        assert!(
+            ui.approval_requests[0]
+                .2
+                .contains("FORA do diretório do projeto"),
+            "{}",
+            ui.approval_requests[0].2
+        );
+        assert!(!results[0].1);
+        assert!(results[0].2.contains("negada"), "{}", results[0].2);
+        assert!(!results[0].2.contains(&segredo));
+    }
+
+    #[test]
+    fn link_para_fora_do_cwd_tambem_pede_confirmacao() {
+        let (root, cwd, segredo) = fora_do_projeto();
+        let fora_dir = root.path().join("fora_dir");
+        std::fs::create_dir_all(&fora_dir).unwrap();
+        std::fs::write(fora_dir.join("alvo.txt"), "conteúdo do alvo\n").unwrap();
+        let link = cwd.join("atalho");
+        #[cfg(windows)]
+        let created = {
+            use std::os::windows::process::CommandExt;
+            std::process::Command::new("cmd")
+                .arg("/C")
+                .raw_arg(format!(
+                    "mklink /J \"{}\" \"{}\"",
+                    link.display(),
+                    fora_dir.display()
+                ))
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&fora_dir, &link).is_ok();
+        assert!(created, "não foi possível criar o link de teste");
+        let _ = segredo;
+
+        let (ui, results, _) = run_read_outside(
+            &cwd,
+            "atalho/alvo.txt",
+            true,
+            false,
+            vec![ApprovalDecision::Allow],
+        );
+        assert_eq!(ui.approval_requests.len(), 1);
+        assert!(
+            ui.approval_requests[0]
+                .2
+                .contains("FORA do diretório do projeto"),
+            "{}",
+            ui.approval_requests[0].2
+        );
+        assert!(results[0].1, "{}", results[0].2);
+        assert!(results[0].2.contains("conteúdo do alvo"));
+    }
+
+    #[test]
+    fn fora_do_cwd_sem_terminal_e_sem_auto_e_bloqueado() {
+        let (root, cwd, segredo) = fora_do_projeto();
+        let abs = root.path().join("fora.txt").display().to_string();
+        for path_arg in ["../fora.txt", abs.as_str(), ".."] {
+            let (ui, results, _) = run_read_outside(&cwd, path_arg, false, false, vec![]);
+            assert!(
+                ui.approval_requests.is_empty(),
+                "sem terminal não deve perguntar"
+            );
+            assert!(!results[0].1, "{path_arg}: {:?}", results[0]);
+            assert!(
+                results[0].2.contains("fora do diretório do projeto"),
+                "{path_arg}: {}",
+                results[0].2
+            );
+            assert!(
+                results[0].2.contains("--auto"),
+                "{path_arg}: {}",
+                results[0].2
+            );
+            assert!(!results[0].2.contains(&segredo), "não pode vazar conteúdo");
+        }
+    }
+
+    #[test]
+    fn fora_do_cwd_com_auto_e_permitido() {
+        let (_root, cwd, segredo) = fora_do_projeto();
+        let (ui, results, _) = run_read_outside(&cwd, "../fora.txt", false, true, vec![]);
+        assert!(ui.approval_requests.is_empty());
+        assert!(results[0].1, "{}", results[0].2);
+        assert!(results[0].2.contains(&segredo));
+    }
+
+    #[test]
+    fn grep_e_list_fora_do_cwd_seguem_a_mesma_regra() {
+        let (root, cwd, _) = fora_do_projeto();
+        let outside_dir = root.path().display().to_string();
+        for (name, args) in [
+            (
+                "grep",
+                json!({"pattern": "segredo", "path": ".."}).to_string(),
+            ),
+            ("list", json!({"path": outside_dir}).to_string()),
+        ] {
+            let client = ScriptedClient::new(vec![
+                Ok(call_completion(vec![("c1", name, &args)], false)),
+                Ok(message_completion("ok", 100, 10)),
+            ]);
+            let mut agent = Agent::new(Box::new(client), agent_config(&cwd));
+            let mut ui = TestUi::new(false);
+            agent.run_turn("faça", &mut ui).unwrap();
+            assert_eq!(ui.tool_results.len(), 1);
+            assert!(!ui.tool_results[0].1, "{name}: {:?}", ui.tool_results[0]);
+            assert!(
+                ui.tool_results[0]
+                    .2
+                    .contains("fora do diretório do projeto"),
+                "{name}: {}",
+                ui.tool_results[0].2
+            );
+
+            // Com terminal, pergunta antes de executar.
+            let client = ScriptedClient::new(vec![
+                Ok(call_completion(vec![("c1", name, &args)], false)),
+                Ok(message_completion("ok", 100, 10)),
+            ]);
+            let mut agent = Agent::new(Box::new(client), agent_config(&cwd));
+            let mut ui = TestUi::new(true);
+            ui.approvals.push_back(ApprovalDecision::Deny);
+            agent.run_turn("faça", &mut ui).unwrap();
+            assert_eq!(ui.approval_requests.len(), 1, "{name}");
+            assert_eq!(ui.approval_requests[0].0, name);
+            assert!(
+                ui.approval_requests[0]
+                    .2
+                    .contains("FORA do diretório do projeto"),
+                "{name}: {}",
+                ui.approval_requests[0].2
+            );
+            assert!(!ui.tool_results[0].1, "{name}");
+            assert!(ui.tool_results[0].2.contains("negada"), "{name}");
+        }
     }
 }

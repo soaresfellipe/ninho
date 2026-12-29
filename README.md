@@ -2,7 +2,7 @@
 
 Agente de código no terminal para os modelos da [Maritaca AI](https://docs.maritaca.ai/) (`S5`, `S5-br-sp`, `S5-nano` e família Sabiá 4).
 
-O `ninho` conversa com o modelo em streaming, lê e edita arquivos do seu projeto, busca com glob/grep e executa comandos no shell (PowerShell no Windows, `sh` no Linux/macOS). Antes de escrever arquivos ou rodar comandos, ele pede confirmação; você pode liberar tudo com `-y` ou `/auto`.
+O `ninho` conversa com o modelo em streaming, lê e edita arquivos do seu projeto, busca com glob/grep e executa comandos no shell (PowerShell no Windows, `sh` no Linux/macOS). Antes de escrever arquivos, rodar comandos ou acessar qualquer caminho fora do diretório do projeto, ele pede confirmação; você pode liberar tudo com `-y` ou `/auto`.
 
 ```
 › Crie um script Python que converte CSV em JSON e teste com um exemplo
@@ -82,7 +82,7 @@ ninho -p "Crie um README.md com instruções de uso do projeto" --auto
 
 O texto final do assistente vai para o stdout; o progresso das ferramentas, avisos e o uso de tokens vão para o stderr. Assim dá para usar em scripts: `ninho -p "..." --auto > resposta.txt`.
 
-Sem `--auto`, ferramentas que alteram arquivos ou rodam comandos ficam bloqueadas quando não há terminal interativo (e são pedidas na confirmação quando há).
+Sem `--auto`, ferramentas que alteram arquivos, rodam comandos ou acessam caminhos fora do diretório do projeto ficam bloqueadas quando não há terminal interativo (e são pedidas na confirmação quando há). O `-p` retorna código diferente de zero se a resposta vier vazia (sem texto nem chamada de ferramenta) ou se o stream terminar antes de `response.completed` (resposta interrompida).
 
 ### Flags
 
@@ -91,7 +91,7 @@ Sem `--auto`, ferramentas que alteram arquivos ou rodam comandos ficam bloqueada
 | `-p, --prompt <TAREFA>` | Executa uma tarefa e sai (modo não interativo) |
 | `-m, --model <MODELO>` | Modelo da Maritaca (padrão: `S5`) |
 | `--effort <NIVEL>` | Esforço de raciocínio: `none`, `minimal`, `low`, `medium`, `high`, `xhigh` |
-| `-y, --auto` | Aprova automaticamente `write`, `edit` e `shell` (também aceita `--yolo`) |
+| `-y, --auto` | Aprova automaticamente `write`, `edit`, `shell` e acesso fora do diretório do projeto (também aceita `--yolo`) |
 | `--show-reasoning` | Mostra o raciocínio (resumo no S5; texto puro no S5-nano) |
 | `--max-output-tokens <N>` | Limite de tokens de saída por resposta |
 | `--base-url <URL>` | URL base da API (padrão: `https://chat.maritaca.ai/api`) |
@@ -115,34 +115,42 @@ As variantes `-br-sp` dos modelos Sabiá 4 custam 30% a mais. Os tokens de racio
 
 | Ferramenta | Argumentos | Confirmação? |
 | --- | --- | --- |
-| `read` | `path`, `offset?`, `limit?` | não |
-| `list` | `path?`, `pattern?` (glob, ex.: `**/*.rs`) | não |
-| `grep` | `pattern` (regex), `path?`, `glob?`, `ignore_case?`, `literal?` | não |
-| `write` | `path`, `content` | sim |
-| `edit` | `path`, `old_string`, `new_string`, `replace_all?` | sim |
+| `read` | `path`, `offset?`, `limit?` | só fora do diretório do projeto |
+| `list` | `path?`, `pattern?` (glob, ex.: `**/*.rs`) | só fora do diretório do projeto |
+| `grep` | `pattern` (regex), `path?`, `glob?`, `ignore_case?`, `literal?` | só fora do diretório do projeto |
+| `write` | `path`, `content` | sim (fora do projeto, com aviso extra) |
+| `edit` | `path`, `old_string`, `new_string`, `replace_all?` | sim (fora do projeto, com aviso extra) |
 | `shell` | `command`, `timeout_secs?` | sim |
 
 Detalhes:
 
 - Caminhos relativos são resolvidos a partir do diretório onde o `ninho` foi iniciado.
-- `edit` faz substituição exata; se o trecho aparecer mais de uma vez, pede mais contexto ou `replace_all: true`. Arquivos com quebras CRLF são tratados.
-- `grep` respeita `.gitignore`, ignora arquivos ocultos/binários e limita a 200 ocorrências por chamada.
-- `shell` usa PowerShell no Windows (`pwsh -NoLogo -NoProfile -NonInteractive -Command ...`, com fallback para `powershell`) e `sh -c` no Linux/macOS. Comandos interativos não são suportados. O timeout padrão é 120 s (configurável até 600 s); ao estourar, o processo é encerrado e o que já foi produzido é devolvido.
+- **Política de caminhos.** `read`, `list`, `grep`, `write` e `edit` só rodam sem confirmação quando o caminho resolvido fica dentro do diretório de trabalho. O `ninho` resolve `..`, caminhos absolutos e o destino real de links simbólicos e junções pelo caminho canônico: se o destino sair do projeto, a chamada pede confirmação com um aviso explícito. Em `-p` sem terminal e sem `--auto`, esse acesso é negado e o modelo recebe um erro claro. Essa política vale para as **ferramentas de arquivo**, não para o que um comando de `shell` faz: a ferramenta `shell` já pede confirmação sempre que não está em modo automático, mas o comando em si roda com as permissões do seu usuário e pode acessar outros diretórios. Em `write` para um arquivo existente, a prévia avisa que o arquivo será sobrescrito por completo e mostra o início do conteúdo atual.
+- `edit` faz substituição exata; se o trecho aparecer mais de uma vez, pede mais contexto ou `replace_all: true`. Funciona em arquivos com quebras CRLF (inclusive trechos de várias linhas) e preserva o tipo de quebra de linha do arquivo ao gravar. Arquivos que não estão em UTF-8 válido são recusados para não corromper o conteúdo (use `write` ou converta antes).
+- `read` e `edit` recusam arquivos acima de 2 MB (`read` avisa e sugere `grep` ou `shell`; `edit` recusa). `read` em um diretório devolve um erro que indica usar `list`.
+- `list` com `pattern` aceita apenas padrões relativos ao diretório consultado, sem `..` nem caminho absoluto.
+- `grep` respeita `.gitignore` mesmo fora de um repositório git, ignora arquivos ocultos/binários e limita a 200 ocorrências por chamada.
+- `shell` usa PowerShell no Windows (`pwsh -NoLogo -NoProfile -NonInteractive -Command ...`, com fallback para `powershell`) e `sh -c` no Linux/macOS. Comandos interativos não são suportados. O processo filho não recebe `MARITACA_API_KEY` nem nenhuma variável `NINHO_*`. O timeout padrão é 120 s (configurável até 600 s); ao estourar, o processo é encerrado junto com seus descendentes (árvore de processos) e o que já foi produzido é devolvido.
 - Resultados muito grandes são truncados para caber no contexto.
+- **Prévias de confirmação.** A prévia mostra até 40 linhas por bloco e diz explicitamente quando corta (`prévia truncada: N linhas omitidas de M`); linhas muito longas são marcadas com `[linha truncada]`. Em `edit`, a prévia mostra o contexto do arquivo ao redor do trecho e avisa quantas linhas ficaram fora. Sequências ANSI/escape e caracteres de controle vindos de arquivos, comandos e do modelo são removidos de tudo o que é impresso no terminal.
 
-Na confirmação, responda `s` (permite uma vez), `n` (nega, e o modelo é avisado para propor outra coisa) ou `a` (libera `write`, `edit` e `shell` pelo resto da sessão).
+Na confirmação, responda `s` (permite uma vez), `n` (nega, e o modelo é avisado para propor outra coisa) ou `a` (libera `write`, `edit`, `shell` e acesso fora do diretório do projeto pelo resto da sessão).
 
 ## AGENTS.md
 
 Se existir um arquivo `AGENTS.md` no diretório de trabalho (ou em diretórios acima dele, até a raiz), o conteúdo é incluído nas instruções do projeto enviadas ao modelo. Quando há mais de um, os mais próximos vêm depois e têm prioridade. O limite de leitura é de 64 KB por arquivo.
 
+As instruções do `AGENTS.md` ficam **abaixo** das regras de segurança do sistema nas instruções enviadas ao modelo: elas orientam o estilo e as convenções do projeto, mas não podem desativar confirmações, mudar a política de caminhos ou relaxar as regras sobre credenciais. Se um `AGENTS.md` pedir algo assim, o `ninho` deve ignorar esse trecho e avisar você.
+
 ## Configuração
 
 Além das variáveis de ambiente e flags, o `ninho` lê um arquivo TOML (veja [`config.example.toml`](config.example.toml)):
 
-- Windows: `%APPDATA%\ninho\config.toml` (e, se não existir, `%USERPROFILE%\.config\ninho\config.toml`)
+- Windows: `%APPDATA%\ninho\config.toml` (e, se não existir, `%USERPROFILE%\.config\ninho\config.toml`, usando `HOME` se `USERPROFILE` não estiver definida)
 - Linux/macOS: `$XDG_CONFIG_HOME/ninho/config.toml` ou `~/.config/ninho/config.toml`
 - Qualquer caminho alternativo: variável `NINHO_CONFIG=/caminho/config.toml`
+
+Chaves desconhecidas no TOML são erro de configuração (código 2), para pegar erros de digitação como `auto_aproved`. Uma `base_url` inválida também falha na hora com código 2, sem tentativas de conexão.
 
 ```toml
 model = "S5"
@@ -176,7 +184,7 @@ Precedência: padrões < arquivo < variáveis de ambiente < flags da linha de co
 - **Responses API em vez de Chat Completions.** A Maritaca recomenda a Responses API (`POST /v1/responses`) para projetos novos, e é nela que o fluxo de raciocínio + ferramentas está documentado por completo: cada resposta traz itens `reasoning` (com `encrypted_content` no S5 e texto puro no S5-nano) junto com os itens `function_call`. O `ninho` usa o modo sem estado (`store: false`, `include: ["reasoning.encrypted_content"]`) e devolve os itens de `output` no `input` da chamada seguinte, para o modelo retomar o raciocínio em vez de recomeçar a cada ferramenta. Na Chat Completions não há mecanismo documentado para devolver o raciocínio do S5. Veja [Reasoning](https://docs.maritaca.ai/en/reasoning) e [Responses API](https://docs.maritaca.ai/en/responses-api).
 - **Raciocínio no terminal.** No S5 o raciocínio é confidencial e só chega criptografado; com `--show-reasoning` o `ninho` pede `reasoning.summary: "auto"` e mostra o resumo em cinza. No S5-nano o raciocínio vem em texto puro e é exibido quando o item final chega (o stream não tem deltas de raciocínio).
 - **Interface de linha com streaming.** Em vez de ratatui, a primeira versão usa um REPL com `rustyline`, cores ANSI, spinner e streaming token a token. Funciona bem no Windows Terminal, mantém histórico e se comporta de forma previsível quando a saída é redirecionada.
-- **Cliente HTTP.** `reqwest` com Rustls (sem OpenSSL), timeout por operação de 600 s (modelos de raciocínio podem ficar longos períodos sem enviar bytes) e retries com backoff exponencial (1 s, 2 s, 4 s… até 30 s, respeitando `Retry-After`) para 408/409/425/429/5xx e falhas de conexão. 401/403/400 não são repetidos e têm mensagens próprias em português.
+- **Cliente HTTP.** `reqwest` com Rustls (sem OpenSSL), timeout por operação de 600 s (modelos de raciocínio podem ficar longos períodos sem enviar bytes) e retries com backoff exponencial (1 s, 2 s, 4 s… até 30 s, respeitando `Retry-After`) para 408/409/425/429/5xx, falhas de conexão e timeouts transitórios. 401/403/400 não são repetidos e têm mensagens próprias em português; erros de configuração (URL inválida, cabeçalho malformado) falham na hora, sem retries. Um stream que termina sem `response.completed` é erro: a resposta pode estar incompleta e o comando retorna código diferente de zero.
 - **Testes sem rede.** O cliente é testado contra um servidor HTTP local (`tiny_http`) com respostas simuladas, incluindo SSE, erros e retries. O loop do agente usa um cliente roteirizado. Os testes do binário também usam um servidor local com um `--base-url` apontando para ele.
 
 ## Desenvolvimento
@@ -196,6 +204,7 @@ Estrutura:
 - `src/tools.rs`: ferramentas `read`, `write`, `edit`, `list`, `grep` e `shell`
 - `src/config.rs`: configuração (TOML + ambiente + flags)
 - `src/instructions.rs`: instruções do sistema e leitura de `AGENTS.md`
+- `src/sanitize.rs`: remoção de sequências ANSI/escape e caracteres de controle antes de escrever no terminal
 - `src/ui.rs`: apresentação no terminal (streaming, raciocínio, confirmação, uso/custo)
 - `src/usage.rs`: preços, tokens e formatação em R$
 - `src/main.rs`: CLI (modo interativo e `-p`)
