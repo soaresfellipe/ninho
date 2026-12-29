@@ -123,10 +123,8 @@ fn main() -> ExitCode {
         let mut ui = TerminalUi::non_interactive(agent.config().show_reasoning);
         return match agent.run_turn(&prompt, &mut ui) {
             Ok(result) => {
-                if result.text.trim().is_empty() && result.iterations <= 1 {
-                    ui.error(
-                        "a resposta do modelo veio vazia (sem texto nem chamada de ferramenta).",
-                    );
+                if result.text.trim().is_empty() {
+                    ui.error("a resposta final do modelo veio vazia (sem texto).");
                     ExitCode::from(1)
                 } else {
                     ExitCode::SUCCESS
