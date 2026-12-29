@@ -9,13 +9,14 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::client::{
-    ClientError, Completion, LlmClient, ReasoningOptions, ResponsesRequest, StreamEvent,
+    CancelToken, ClientError, Completion, LlmClient, ReasoningOptions, ResponsesRequest,
+    StreamEvent,
 };
 use crate::config::{Config, ReasoningEffort};
 use crate::instructions::{build_instructions, load_agents_instructions};
 use crate::tools::{
-    ToolContext, ToolOutcome, describe_call, execute_tool, is_mutating_tool, outside_cwd_paths,
-    preview_call, tool_definitions,
+    ToolCallInfo, ToolContext, ToolOutcome, describe_call, execute_tool, is_mutating_tool,
+    outside_cwd_paths, preview_call, tool_call_info, tool_definitions,
 };
 use crate::usage::{TokenUsage, pricing_for};
 
@@ -32,14 +33,23 @@ pub enum ApprovalDecision {
 pub trait Ui {
     /// Se é possível perguntar ao usuário (stdin interativo).
     fn can_prompt(&self) -> bool;
-    /// Chamado antes de cada requisição ao modelo.
-    fn on_request_start(&mut self);
+    /// Chamado antes de cada requisição ao modelo. Devolve o token que a
+    /// interface aciona se o usuário cancelar a resposta em andamento.
+    fn on_request_start(&mut self) -> CancelToken;
     fn on_text_delta(&mut self, text: &str);
     fn on_reasoning_delta(&mut self, text: &str);
     /// Fim de uma resposta do modelo (antes de executar ferramentas ou encerrar).
     fn on_step_end(&mut self);
     fn on_tool_call(&mut self, description: &str);
+    /// Versão estruturada de `on_tool_call`; a padrão delega para a textual.
+    fn on_tool_call_info(&mut self, info: &ToolCallInfo) {
+        self.on_tool_call(&info.description);
+    }
     fn on_tool_result(&mut self, name: &str, outcome: &ToolOutcome);
+    /// Versão estruturada de `on_tool_result`; a padrão delega para a textual.
+    fn on_tool_result_info(&mut self, info: &ToolCallInfo, outcome: &ToolOutcome) {
+        self.on_tool_result(&info.name, outcome);
+    }
     fn approve(&mut self, name: &str, description: &str, preview: &str) -> ApprovalDecision;
     fn on_usage(&mut self, usage: &TokenUsage, session: &SessionStats);
     fn on_incomplete(&mut self);
@@ -100,6 +110,7 @@ impl AgentConfig {
 pub enum AgentError {
     Client(ClientError),
     MaxIterations(usize),
+    Cancelled,
 }
 
 impl fmt::Display for AgentError {
@@ -111,6 +122,7 @@ impl fmt::Display for AgentError {
                 "O agente atingiu o limite de {n} iterações sem terminar a tarefa. \
                  Isso pode indicar um laço repetindo ferramentas; tente dividir a tarefa em partes menores."
             ),
+            AgentError::Cancelled => write!(f, "Resposta cancelada pelo usuário."),
         }
     }
 }
@@ -248,16 +260,21 @@ impl Agent {
 
         for iteration in 0..self.config.max_iterations {
             let request = self.build_request();
-            ui.on_request_start();
+            let cancel = ui.on_request_start();
             let result = {
                 let mut on_event = |ev: StreamEvent<'_>| match ev {
                     StreamEvent::TextDelta(text) => ui.on_text_delta(text),
                     StreamEvent::ReasoningDelta(text) => ui.on_reasoning_delta(text),
                 };
-                self.client.stream_response(&request, &mut on_event)
+                self.client
+                    .stream_response_cancellable(&request, &mut on_event, &cancel)
             };
             ui.on_step_end();
-            let completion = result?;
+            let completion = match result {
+                Ok(c) => c,
+                Err(ClientError::Cancelled) => return Err(AgentError::Cancelled),
+                Err(e) => return Err(AgentError::Client(e)),
+            };
             if completion.incomplete {
                 ui.on_incomplete();
             }
@@ -302,28 +319,41 @@ impl Agent {
         let args: Value = match serde_json::from_str::<Value>(args_source) {
             Ok(v @ Value::Object(_)) => v,
             Ok(_) => {
-                ui.on_tool_call(&format!("{} (argumentos inválidos)", call.name));
+                let info = ToolCallInfo {
+                    name: call.name.clone(),
+                    description: format!("{} (argumentos inválidos)", call.name),
+                    arg: String::new(),
+                    change: None,
+                };
+                ui.on_tool_call_info(&info);
                 let outcome = ToolOutcome::err(format!(
                     "Os argumentos de {} devem ser um objeto JSON.",
                     call.name
                 ));
-                ui.on_tool_result(&call.name, &outcome);
+                ui.on_tool_result_info(&info, &outcome);
                 return outcome;
             }
             Err(e) => {
-                ui.on_tool_call(&format!("{} (argumentos inválidos)", call.name));
+                let info = ToolCallInfo {
+                    name: call.name.clone(),
+                    description: format!("{} (argumentos inválidos)", call.name),
+                    arg: String::new(),
+                    change: None,
+                };
+                ui.on_tool_call_info(&info);
                 let outcome = ToolOutcome::err(format!(
                     "Argumentos JSON inválidos para {}: {e}. Recebido: {}",
                     call.name,
                     truncate_for_message(args_source, 300)
                 ));
-                ui.on_tool_result(&call.name, &outcome);
+                ui.on_tool_result_info(&info, &outcome);
                 return outcome;
             }
         };
 
         let description = describe_call(&call.name, &args, &self.config.cwd);
-        ui.on_tool_call(&description);
+        let info = tool_call_info(&call.name, &args, &self.config.cwd, &description);
+        ui.on_tool_call_info(&info);
 
         // Ferramentas mutantes sempre pedem confirmação; ferramentas de arquivo
         // também pedem quando o caminho resolvido sai do diretório de trabalho.
@@ -346,7 +376,7 @@ impl Agent {
                         call.name
                     ))
                 };
-                ui.on_tool_result(&call.name, &outcome);
+                ui.on_tool_result_info(&info, &outcome);
                 return outcome;
             }
             let mut preview = preview_call(&call.name, &args, &self.config.cwd);
@@ -363,7 +393,7 @@ impl Agent {
                     let outcome = ToolOutcome::err(
                         "Ação negada pelo usuário. A ferramenta não foi executada; proponha outra abordagem ou pergunte o que ele prefere.",
                     );
-                    ui.on_tool_result(&call.name, &outcome);
+                    ui.on_tool_result_info(&info, &outcome);
                     return outcome;
                 }
             }
@@ -374,7 +404,7 @@ impl Agent {
             shell_timeout: self.config.shell_timeout,
         };
         let outcome = execute_tool(&call.name, &args, &ctx);
-        ui.on_tool_result(&call.name, &outcome);
+        ui.on_tool_result_info(&info, &outcome);
         outcome
     }
 }
@@ -572,8 +602,9 @@ mod tests {
         fn can_prompt(&self) -> bool {
             self.can_prompt
         }
-        fn on_request_start(&mut self) {
+        fn on_request_start(&mut self) -> CancelToken {
             self.request_starts += 1;
+            CancelToken::new()
         }
         fn on_text_delta(&mut self, text: &str) {
             self.text.push_str(text);
@@ -1354,5 +1385,106 @@ mod tests {
             assert!(!ui.tool_results[0].1, "{name}");
             assert!(ui.tool_results[0].2.contains("negada"), "{name}");
         }
+    }
+
+    #[test]
+    fn cancelamento_no_streaming_vira_agent_error_cancelled() {
+        use std::sync::Mutex as StdMutex;
+        struct CancelClient {
+            saw_cancelled: StdMutex<bool>,
+        }
+        impl LlmClient for CancelClient {
+            fn stream_response(
+                &self,
+                _request: &ResponsesRequest,
+                on_event: &mut dyn FnMut(StreamEvent<'_>),
+            ) -> Result<Completion, ClientError> {
+                on_event(StreamEvent::TextDelta("parcial"));
+                Err(ClientError::Cancelled)
+            }
+            fn stream_response_cancellable(
+                &self,
+                request: &ResponsesRequest,
+                on_event: &mut dyn FnMut(StreamEvent<'_>),
+                cancel: &CancelToken,
+            ) -> Result<Completion, ClientError> {
+                *self.saw_cancelled.lock().unwrap() = cancel.is_cancelled();
+                self.stream_response(request, on_event)
+            }
+        }
+        struct CancellingUi {
+            token: Option<CancelToken>,
+            text: String,
+            step_ends: usize,
+        }
+        impl Ui for CancellingUi {
+            fn can_prompt(&self) -> bool {
+                false
+            }
+            fn on_request_start(&mut self) -> CancelToken {
+                let token = CancelToken::new();
+                token.cancel();
+                self.token = Some(token.clone());
+                token
+            }
+            fn on_text_delta(&mut self, text: &str) {
+                self.text.push_str(text);
+            }
+            fn on_reasoning_delta(&mut self, _text: &str) {}
+            fn on_step_end(&mut self) {
+                self.step_ends += 1;
+            }
+            fn on_tool_call(&mut self, _description: &str) {}
+            fn on_tool_result(&mut self, _name: &str, _outcome: &ToolOutcome) {}
+            fn approve(
+                &mut self,
+                _name: &str,
+                _description: &str,
+                _preview: &str,
+            ) -> ApprovalDecision {
+                ApprovalDecision::Deny
+            }
+            fn on_usage(&mut self, _usage: &TokenUsage, _session: &SessionStats) {}
+            fn on_incomplete(&mut self) {}
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let client = std::sync::Arc::new(CancelClient {
+            saw_cancelled: StdMutex::new(false),
+        });
+        struct Shared(std::sync::Arc<CancelClient>);
+        impl LlmClient for Shared {
+            fn stream_response(
+                &self,
+                r: &ResponsesRequest,
+                ev: &mut dyn FnMut(StreamEvent<'_>),
+            ) -> Result<Completion, ClientError> {
+                self.0.stream_response(r, ev)
+            }
+            fn stream_response_cancellable(
+                &self,
+                r: &ResponsesRequest,
+                ev: &mut dyn FnMut(StreamEvent<'_>),
+                cancel: &CancelToken,
+            ) -> Result<Completion, ClientError> {
+                self.0.stream_response_cancellable(r, ev, cancel)
+            }
+        }
+        let mut agent = Agent::new(Box::new(Shared(client.clone())), agent_config(dir.path()));
+        let mut ui = CancellingUi {
+            token: None,
+            text: String::new(),
+            step_ends: 0,
+        };
+        let err = agent.run_turn("faça algo longo", &mut ui).unwrap_err();
+        assert!(matches!(err, AgentError::Cancelled), "{err:?}");
+        assert_eq!(err.to_string(), "Resposta cancelada pelo usuário.");
+        assert!(ui.token.is_some());
+        assert!(*client.saw_cancelled.lock().unwrap());
+        assert_eq!(ui.text, "parcial");
+        assert_eq!(ui.step_ends, 1);
+        // A mensagem do usuário permanece no histórico; nada da resposta parcial entra.
+        assert_eq!(agent.history().len(), 1);
+        assert_eq!(agent.history()[0]["content"], "faça algo longo");
+        assert_eq!(agent.stats().requests, 0);
     }
 }

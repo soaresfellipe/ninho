@@ -11,6 +11,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{BufRead, BufReader};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -18,6 +21,25 @@ use serde_json::Value;
 
 use crate::config::Config;
 use crate::usage::TokenUsage;
+
+/// Sinal de cancelamento compartilhado entre a interface (que aperta Esc) e o
+/// cliente HTTP (que interrompe o streaming e devolve `ClientError::Cancelled`).
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
 
 pub const MAX_RETRIES_DEFAULT: u32 = 3;
 
@@ -99,6 +121,8 @@ pub enum ClientError {
     },
     Protocol(String),
     InvalidConfig(String),
+    /// O usuário cancelou a resposta em andamento (Esc/Ctrl+C).
+    Cancelled,
 }
 
 impl fmt::Display for ClientError {
@@ -183,6 +207,7 @@ impl fmt::Display for ClientError {
                 f,
                 "Configuração inválida para a API da Maritaca: {message}. Confira --base-url, NINHO_BASE_URL e a chave (sem quebras de linha)."
             ),
+            ClientError::Cancelled => write!(f, "Resposta cancelada pelo usuário."),
         }
     }
 }
@@ -208,12 +233,30 @@ impl Default for RetryPolicy {
 
 /// Interface do cliente de LLM. Permite substituir a API real por respostas
 /// simuladas nos testes do loop do agente.
-pub trait LlmClient {
+///
+/// `Send` é exigido porque na interface interativa cada rodada roda em uma
+/// thread de trabalho enquanto o terminal segue respondendo a teclas e redesenho.
+pub trait LlmClient: Send {
     fn stream_response(
         &self,
         request: &ResponsesRequest,
         on_event: &mut dyn FnMut(StreamEvent<'_>),
     ) -> Result<Completion, ClientError>;
+
+    /// Como `stream_response`, mas interrompível: quando `cancel` é acionado,
+    /// devolve `ClientError::Cancelled` o quanto antes (sem esperar o próximo
+    /// delta nem o fim da resposta).
+    fn stream_response_cancellable(
+        &self,
+        request: &ResponsesRequest,
+        on_event: &mut dyn FnMut(StreamEvent<'_>),
+        cancel: &CancelToken,
+    ) -> Result<Completion, ClientError> {
+        if cancel.is_cancelled() {
+            return Err(ClientError::Cancelled);
+        }
+        self.stream_response(request, on_event)
+    }
 }
 
 pub struct MaritacaClient {
@@ -256,17 +299,31 @@ impl MaritacaClient {
     pub fn endpoint(&self) -> String {
         format!("{}/v1/responses", self.base_url)
     }
+}
 
-    fn delay_for(&self, attempt: u32, retry_after: Option<u64>) -> Duration {
-        if let Some(secs) = retry_after {
-            return Duration::from_secs(secs.clamp(1, 60));
-        }
-        let factor = 1u32 << attempt.min(10);
-        self.retry
-            .base_delay
-            .saturating_mul(factor)
-            .min(self.retry.max_delay)
+fn delay_for(retry: &RetryPolicy, attempt: u32, retry_after: Option<u64>) -> Duration {
+    if let Some(secs) = retry_after {
+        return Duration::from_secs(secs.clamp(1, 60));
     }
+    let factor = 1u32 << attempt.min(10);
+    retry.base_delay.saturating_mul(factor).min(retry.max_delay)
+}
+
+/// Dorme `delay` em passos curtos para responder ao cancelamento com agilidade.
+fn sleep_interruptible(delay: Duration, cancel: Option<&CancelToken>) -> Result<(), ClientError> {
+    let mut remaining = delay;
+    while !remaining.is_zero() {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(ClientError::Cancelled);
+        }
+        let step = remaining.min(Duration::from_millis(50));
+        std::thread::sleep(step);
+        remaining = remaining.saturating_sub(step);
+    }
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(ClientError::Cancelled);
+    }
+    Ok(())
 }
 
 fn truncate_text(s: &str, max_chars: usize) -> String {
@@ -338,166 +395,275 @@ fn describe_transport_error(err: &reqwest::Error) -> String {
     }
 }
 
+/// Faz a requisição de streaming com repetição em erros transitórios.
+/// `cancel` é checado antes de cada tentativa, durante a espera entre
+/// tentativas e a cada linha do stream SSE.
+fn stream_request(
+    http: &reqwest::blocking::Client,
+    base_url: &str,
+    api_key: &str,
+    retry: &RetryPolicy,
+    request: &ResponsesRequest,
+    on_event: &mut dyn FnMut(StreamEvent<'_>),
+    cancel: Option<&CancelToken>,
+) -> Result<Completion, ClientError> {
+    let url = format!("{base_url}/v1/responses");
+    let body = serde_json::to_vec(request).map_err(|e| {
+        ClientError::Protocol(format!("não foi possível serializar a requisição: {e}"))
+    })?;
+    let mut attempt: u32 = 0;
+    loop {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(ClientError::Cancelled);
+        }
+        let result = http
+            .post(&url)
+            .header("Authorization", format!("Bearer {api_key}"))
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream")
+            .body(body.clone())
+            .send();
+        match result {
+            Ok(response) => {
+                let status = response.status();
+                if status.is_success() {
+                    return read_success_response(response, on_event, cancel);
+                }
+                let status_code = status.as_u16();
+                let retry_after = parse_retry_after(response.headers());
+                let text = response.text().unwrap_or_default();
+                let (code, message) = parse_error_body(&text);
+                match status_code {
+                    401 => return Err(ClientError::Unauthorized { message }),
+                    403 => return Err(ClientError::Forbidden { message }),
+                    _ => {}
+                }
+                let retryable = matches!(
+                    status_code,
+                    408 | 409 | 425 | 429 | 500 | 502 | 503 | 504 | 529
+                );
+                if retryable && attempt < retry.max_retries {
+                    let delay = delay_for(retry, attempt, retry_after);
+                    attempt += 1;
+                    sleep_interruptible(delay, cancel)?;
+                    continue;
+                }
+                if status_code == 429 {
+                    return Err(ClientError::RateLimited {
+                        message,
+                        retries: attempt,
+                        retry_after_secs: retry_after,
+                    });
+                }
+                if status.is_client_error() {
+                    return Err(ClientError::InvalidRequest {
+                        status: status_code,
+                        code,
+                        message,
+                    });
+                }
+                return Err(ClientError::Server {
+                    status: status_code,
+                    message,
+                    retries: attempt,
+                });
+            }
+            Err(err) => {
+                // Erros de construção (URL malformada, header inválido, chave com
+                // quebra de linha) não são transitórios: falham na hora com uma
+                // mensagem de configuração, sem repetir.
+                if err.is_builder() {
+                    return Err(ClientError::InvalidConfig(describe_transport_error(&err)));
+                }
+                let transient = err.is_timeout() || err.is_connect();
+                if transient && attempt < retry.max_retries {
+                    let delay = delay_for(retry, attempt, None);
+                    attempt += 1;
+                    sleep_interruptible(delay, cancel)?;
+                    continue;
+                }
+                return Err(ClientError::Network {
+                    message: describe_transport_error(&err),
+                    retries: attempt,
+                });
+            }
+        }
+    }
+}
+
+fn read_success_response(
+    response: reqwest::blocking::Response,
+    on_event: &mut dyn FnMut(StreamEvent<'_>),
+    cancel: Option<&CancelToken>,
+) -> Result<Completion, ClientError> {
+    if !response.status().is_success() {
+        return Err(ClientError::Protocol(format!(
+            "status inesperado {}",
+            response.status()
+        )));
+    }
+    let is_json = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| ct.to_ascii_lowercase().contains("application/json"))
+        .unwrap_or(false);
+    if is_json {
+        let text = response.text().map_err(|e| ClientError::Network {
+            message: describe_transport_error(&e),
+            retries: 0,
+        })?;
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(ClientError::Cancelled);
+        }
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|e| ClientError::Protocol(format!("JSON inválido na resposta: {e}")))?;
+        let mut state = StreamState::default();
+        state.apply_response_object(&value, on_event)?;
+        state.completed = true;
+        return state.finish();
+    }
+
+    let mut state = StreamState::default();
+    let reader = BufReader::new(response);
+    let mut event_name = String::new();
+    let mut data_lines: Vec<String> = Vec::new();
+    let mut reader = reader.split(b'\n');
+    loop {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(ClientError::Cancelled);
+        }
+        let next = reader.next();
+        let Some(line) = next else { break };
+        let line = line.map_err(|e| ClientError::Network {
+            message: format!("conexão interrompida durante o streaming: {e}"),
+            retries: 0,
+        })?;
+        let line = String::from_utf8_lossy(&line);
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            if data_lines.is_empty() {
+                event_name.clear();
+                continue;
+            }
+            let data = data_lines.join("\n");
+            data_lines.clear();
+            let name = std::mem::take(&mut event_name);
+            if state.handle_sse_event(&name, &data, on_event)? {
+                break;
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("event:") {
+            event_name = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+        }
+    }
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(ClientError::Cancelled);
+    }
+    if !data_lines.is_empty() && !state.done {
+        let data = data_lines.join("\n");
+        let name = std::mem::take(&mut event_name);
+        state.handle_sse_event(&name, &data, on_event)?;
+    }
+    state.finish()
+}
+
 impl LlmClient for MaritacaClient {
     fn stream_response(
         &self,
         request: &ResponsesRequest,
         on_event: &mut dyn FnMut(StreamEvent<'_>),
     ) -> Result<Completion, ClientError> {
-        let url = self.endpoint();
-        let body = serde_json::to_vec(request).map_err(|e| {
-            ClientError::Protocol(format!("não foi possível serializar a requisição: {e}"))
-        })?;
-        let mut attempt: u32 = 0;
-        loop {
-            let result = self
-                .http
-                .post(&url)
-                .header("Authorization", format!("Bearer {}", self.api_key))
-                .header("Content-Type", "application/json")
-                .header("Accept", "text/event-stream")
-                .body(body.clone())
-                .send();
-            match result {
-                Ok(response) => {
-                    let status = response.status();
-                    if status.is_success() {
-                        return self.read_success_response(response, on_event);
-                    }
-                    let status_code = status.as_u16();
-                    let retry_after = parse_retry_after(response.headers());
-                    let text = response.text().unwrap_or_default();
-                    let (code, message) = parse_error_body(&text);
-                    match status_code {
-                        401 => return Err(ClientError::Unauthorized { message }),
-                        403 => return Err(ClientError::Forbidden { message }),
-                        _ => {}
-                    }
-                    let retryable = matches!(
-                        status_code,
-                        408 | 409 | 425 | 429 | 500 | 502 | 503 | 504 | 529
-                    );
-                    if retryable && attempt < self.retry.max_retries {
-                        let delay = self.delay_for(attempt, retry_after);
-                        attempt += 1;
-                        std::thread::sleep(delay);
-                        continue;
-                    }
-                    if status_code == 429 {
-                        return Err(ClientError::RateLimited {
-                            message,
-                            retries: attempt,
-                            retry_after_secs: retry_after,
-                        });
-                    }
-                    if status.is_client_error() {
-                        return Err(ClientError::InvalidRequest {
-                            status: status_code,
-                            code,
-                            message,
-                        });
-                    }
-                    return Err(ClientError::Server {
-                        status: status_code,
-                        message,
-                        retries: attempt,
-                    });
-                }
-                Err(err) => {
-                    // Erros de construção (URL malformada, header inválido, chave com
-                    // quebra de linha) não são transitórios: falham na hora com uma
-                    // mensagem de configuração, sem repetir.
-                    if err.is_builder() {
-                        return Err(ClientError::InvalidConfig(describe_transport_error(&err)));
-                    }
-                    let transient = err.is_timeout() || err.is_connect();
-                    if transient && attempt < self.retry.max_retries {
-                        let delay = self.delay_for(attempt, None);
-                        attempt += 1;
-                        std::thread::sleep(delay);
-                        continue;
-                    }
-                    return Err(ClientError::Network {
-                        message: describe_transport_error(&err),
-                        retries: attempt,
-                    });
-                }
-            }
-        }
+        stream_request(
+            &self.http,
+            &self.base_url,
+            &self.api_key,
+            &self.retry,
+            request,
+            on_event,
+            None,
+        )
     }
-}
 
-impl MaritacaClient {
-    fn read_success_response(
+    fn stream_response_cancellable(
         &self,
-        response: reqwest::blocking::Response,
+        request: &ResponsesRequest,
         on_event: &mut dyn FnMut(StreamEvent<'_>),
+        cancel: &CancelToken,
     ) -> Result<Completion, ClientError> {
-        if !response.status().is_success() {
-            return Err(ClientError::Protocol(format!(
-                "status inesperado {}",
-                response.status()
-            )));
+        if cancel.is_cancelled() {
+            return Err(ClientError::Cancelled);
         }
-        let is_json = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(|ct| ct.to_ascii_lowercase().contains("application/json"))
-            .unwrap_or(false);
-        if is_json {
-            let itself = response;
-            let text = itself.text().map_err(|e| ClientError::Network {
-                message: describe_transport_error(&e),
+        enum Msg {
+            Text(String),
+            Reasoning(String),
+            Done(Result<Completion, ClientError>),
+        }
+        // O streaming bloqueia na leitura do socket; roda numa thread própria
+        // para que a interface possa voltar na hora quando o usuário cancela.
+        // Se o servidor ficar em silêncio, a thread termina sozinha assim que
+        // chegar a próxima linha (ou no timeout do cliente HTTP).
+        let (tx, rx) = mpsc::channel::<Msg>();
+        let http = self.http.clone();
+        let base_url = self.base_url.clone();
+        let api_key = self.api_key.clone();
+        let retry = self.retry.clone();
+        let request_owned = request.clone();
+        let cancel_worker = cancel.clone();
+        let tx_worker = tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("ninho-stream".to_string())
+            .spawn(move || {
+                let mut emit = |ev: StreamEvent<'_>| {
+                    let msg = match ev {
+                        StreamEvent::TextDelta(t) => Msg::Text(t.to_string()),
+                        StreamEvent::ReasoningDelta(t) => Msg::Reasoning(t.to_string()),
+                    };
+                    let _ = tx_worker.send(msg);
+                };
+                let result = stream_request(
+                    &http,
+                    &base_url,
+                    &api_key,
+                    &retry,
+                    &request_owned,
+                    &mut emit,
+                    Some(&cancel_worker),
+                );
+                let _ = tx_worker.send(Msg::Done(result));
+            });
+        if let Err(e) = spawned {
+            return Err(ClientError::Network {
+                message: format!("não foi possível iniciar a thread de streaming: {e}"),
                 retries: 0,
-            })?;
-            let value: Value = serde_json::from_str(&text)
-                .map_err(|e| ClientError::Protocol(format!("JSON inválido na resposta: {e}")))?;
-            let mut state = StreamState::default();
-            state.apply_response_object(&value, on_event)?;
-            state.completed = true;
-            return state.finish();
+            });
         }
-
-        let mut state = StreamState::default();
-        let reader = BufReader::new(response);
-        let mut event_name = String::new();
-        let mut data_lines: Vec<String> = Vec::new();
-        let mut reader = reader.split(b'\n');
+        drop(tx);
         loop {
-            let next = reader.next();
-            let Some(line) = next else { break };
-            let line = line.map_err(|e| ClientError::Network {
-                message: format!("conexão interrompida durante o streaming: {e}"),
-                retries: 0,
-            })?;
-            let line = String::from_utf8_lossy(&line);
-            let line = line.trim_end_matches('\r');
-            if line.is_empty() {
-                if data_lines.is_empty() {
-                    event_name.clear();
-                    continue;
+            match rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(Msg::Text(text)) => on_event(StreamEvent::TextDelta(&text)),
+                Ok(Msg::Reasoning(text)) => on_event(StreamEvent::ReasoningDelta(&text)),
+                Ok(Msg::Done(result)) => {
+                    if cancel.is_cancelled() {
+                        return Err(ClientError::Cancelled);
+                    }
+                    return result;
                 }
-                let data = data_lines.join("\n");
-                data_lines.clear();
-                let name = std::mem::take(&mut event_name);
-                if state.handle_sse_event(&name, &data, on_event)? {
-                    break;
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if cancel.is_cancelled() {
+                        return Err(ClientError::Cancelled);
+                    }
                 }
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("event:") {
-                event_name = rest.trim().to_string();
-            } else if let Some(rest) = line.strip_prefix("data:") {
-                data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(ClientError::Protocol(
+                        "a thread de streaming terminou sem resposta".to_string(),
+                    ));
+                }
             }
         }
-        if !data_lines.is_empty() && !state.done {
-            let data = data_lines.join("\n");
-            let name = std::mem::take(&mut event_name);
-            state.handle_sse_event(&name, &data, on_event)?;
-        }
-        state.finish()
     }
 }
 
@@ -1292,6 +1458,112 @@ mod tests {
         assert_eq!(
             parse_error_body("texto puro"),
             (None, "texto puro".to_string())
+        );
+    }
+
+    /// Servidor TCP cru que envia um evento SSE e depois fica em silêncio,
+    /// simulando o modelo "pensando" sem mandar mais bytes.
+    fn start_stalled_sse(
+        first_chunk: &'static str,
+    ) -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let release = Arc::new(AtomicBool::new(false));
+        let release_worker = Arc::clone(&release);
+        let handle = thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut headers = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        headers.extend_from_slice(&buf[..n]);
+                        if headers.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+            );
+            let chunk = format!("{:x}\r\n{}\r\n", first_chunk.len(), first_chunk);
+            let _ = stream.write_all(chunk.as_bytes());
+            let _ = stream.flush();
+            while !release_worker.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            let _ = stream.write_all(b"0\r\n\r\n");
+        });
+        (format!("http://{addr}"), release, handle)
+    }
+
+    #[test]
+    fn cancelamento_devolve_cancelled_mesmo_com_servidor_em_silencio() {
+        let chunk = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Oi\"}\n\n";
+        let (base_url, release, handle) = start_stalled_sse(chunk);
+        let client = MaritacaClient::new(
+            &base_url,
+            "chave-de-teste",
+            RetryPolicy {
+                max_retries: 0,
+                base_delay: Duration::from_millis(1),
+                max_delay: Duration::from_millis(1),
+            },
+        )
+        .unwrap();
+        let cancel = CancelToken::new();
+        let cancel_cb = cancel.clone();
+        let mut received = String::new();
+        let start = std::time::Instant::now();
+        let result = client.stream_response_cancellable(
+            &sample_request(),
+            &mut |ev| {
+                if let StreamEvent::TextDelta(t) = ev {
+                    received.push_str(t);
+                    cancel_cb.cancel();
+                }
+            },
+            &cancel,
+        );
+        let elapsed = start.elapsed();
+        assert!(matches!(result, Err(ClientError::Cancelled)), "{result:?}");
+        assert_eq!(received, "Oi");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "cancelamento demorou demais: {elapsed:?}"
+        );
+        release.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn token_ja_cancelado_nao_faz_requisicao() {
+        let client = MaritacaClient::new(
+            "http://127.0.0.1:1",
+            "k",
+            RetryPolicy {
+                max_retries: 0,
+                base_delay: Duration::from_millis(1),
+                max_delay: Duration::from_millis(1),
+            },
+        )
+        .unwrap();
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let mut called = false;
+        let result =
+            client.stream_response_cancellable(&sample_request(), &mut |_| called = true, &cancel);
+        assert!(matches!(result, Err(ClientError::Cancelled)), "{result:?}");
+        assert!(!called);
+        assert_eq!(
+            ClientError::Cancelled.to_string(),
+            "Resposta cancelada pelo usuário."
         );
     }
 }

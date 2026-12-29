@@ -38,8 +38,12 @@ jobs:
         run: cargo build --release
 
   msrv:
-    name: MSRV (1.88)
-    runs-on: ubuntu-latest
+    name: MSRV (1.88) · ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v5
 

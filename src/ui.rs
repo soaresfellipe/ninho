@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::agent::{ApprovalDecision, SessionStats, Ui};
+use crate::client::CancelToken;
 use crate::sanitize::sanitize_terminal;
 use crate::tools::ToolOutcome;
 use crate::usage::{format_brl, format_int};
@@ -324,10 +325,11 @@ impl Ui for TerminalUi {
         self.can_prompt
     }
 
-    fn on_request_start(&mut self) {
+    fn on_request_start(&mut self) -> CancelToken {
         self.finish_line();
         let enabled = self.spinner_enabled && self.interactive;
         self.spinner = Some(Spinner::start("pensando…", !self.interactive, enabled));
+        CancelToken::new()
     }
 
     fn on_text_delta(&mut self, text: &str) {

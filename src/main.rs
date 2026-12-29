@@ -1,45 +1,17 @@
-use std::io::{BufRead, IsTerminal};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 
 use clap::Parser;
-use rustyline::error::ReadlineError;
 
-use ninho::agent::{Agent, AgentConfig};
+use ninho::agent::{Agent, AgentConfig, AgentError};
 use ninho::client::MaritacaClient;
-use ninho::config::{self, Config, ConfigOverrides, ReasoningEffort};
+use ninho::commands::{self, MessageLevel};
+use ninho::config::{self, Config, ConfigOverrides};
 use ninho::sanitize::sanitize_terminal;
+use ninho::tui;
 use ninho::ui::TerminalUi;
-use ninho::usage::{format_brl, format_int};
-
-const HELP_TEXT: &str = "\
-Comandos:
-  /ajuda              mostra esta ajuda
-  /modelo [nome]      mostra os modelos disponíveis ou troca o modelo da sessão
-  /esforco [nivel]    mostra ou define o esforço de raciocínio (none, minimal, low, medium, high, xhigh ou padrao)
-  /raciocinio         mostra ou oculta o raciocínio do modelo
-  /auto               liga ou desliga a aprovação automática de write, edit, shell e acesso fora do projeto
-  /custo              mostra o uso de tokens e o custo estimado da sessão
-  /limpar             apaga a conversa e as estatísticas da sessão
-  /sair               encerra o ninho
-
-Dicas:
-  • Setas ↑/↓ navegam pelo histórico de comandos.
-  • Ctrl+C cancela a linha atual; Ctrl+D ou /sair encerra.
-  • Para liberar write, edit, shell e acesso fora do projeto sem confirmação, use /auto ou comece com -y.";
-
-const MODELS_HELP: &str = "\
-Modelos disponíveis:
-  S5                mais inteligente; 1M de contexto; raciocínio criptografado (padrão)
-  S5-br-sp          igual ao S5, com processamento 100% no Brasil (30% mais caro)
-  S5-nano           compacto e barato; 256K de contexto; raciocínio em texto puro
-  sabia-4-thinking  geração anterior com raciocínio; 1M de contexto
-  sabia-4           geração anterior para uso geral; 128K de contexto
-  sabiazinho-4      geração anterior, rápido e barato; 128K de contexto
-
-Preços (R$ por 1M de tokens, entrada/saída):
-  S5 0,50/2,50 · S5-br-sp 0,65/3,25 · S5-nano 0,10/0,60
-  sabia-4-thinking 5,00/40,00 · sabia-4 5,00/20,00 · sabiazinho-4 1,00/4,00";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -137,7 +109,7 @@ fn main() -> ExitCode {
         };
     }
 
-    interactive(&mut agent, &env, &cwd)
+    interactive(agent, &env, &cwd)
 }
 
 fn check_api_key(config: &Config, env: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
@@ -157,35 +129,46 @@ fn check_api_key(config: &Config, env: &dyn Fn(&str) -> Option<String>) -> Resul
     ))
 }
 
-fn effort_label(agent: &Agent) -> &'static str {
-    match agent.effective_effort() {
-        Some(e) => e.as_str(),
-        None => "não se aplica a este modelo",
-    }
-}
-
 fn print_banner(ui: &mut TerminalUi, agent: &Agent, cwd: &Path) {
     ui.print_banner(
         &agent.config().model,
-        effort_label(agent),
+        commands::effort_label(agent),
         cwd,
         agent.auto_approve(),
         agent.config().show_reasoning,
     );
 }
 
-fn interactive(agent: &mut Agent, env: &dyn Fn(&str) -> Option<String>, cwd: &Path) -> ExitCode {
+fn interactive(agent: Agent, env: &dyn Fn(&str) -> Option<String>, cwd: &Path) -> ExitCode {
+    let stdin_tty = std::io::stdin().is_terminal();
+    let stdout_tty = std::io::stdout().is_terminal();
+    let dumb = env("TERM").is_some_and(|v| v.eq_ignore_ascii_case("dumb"));
+    let plain_forced = env("NINHO_PLAIN").is_some_and(|v| !v.is_empty() && v != "0");
+    if stdin_tty && stdout_tty && !dumb && !plain_forced {
+        let history_path = config::history_path(env);
+        let shared = Arc::new(Mutex::new(agent));
+        let outcome = tui::run_tui(shared, cwd, history_path, env);
+        println!("{}", outcome.summary);
+        if let Some(error) = outcome.error {
+            eprintln!("erro: {}", sanitize_terminal(&error));
+            return ExitCode::from(1);
+        }
+        return ExitCode::SUCCESS;
+    }
+    interactive_text(agent, cwd, stdin_tty)
+}
+
+/// Modo texto: entrada por pipe (cada linha vira uma tarefa, sem edição) ou
+/// terminal sem tela cheia (`TERM=dumb`, `NINHO_PLAIN=1` ou saída redirecionada).
+fn interactive_text(mut agent: Agent, cwd: &Path, stdin_tty: bool) -> ExitCode {
     let mut ui = TerminalUi::interactive(agent.config().show_reasoning);
-    print_banner(&mut ui, agent, cwd);
-    let history_path = config::history_path(env);
-    if let Some(path) = &history_path
+    print_banner(&mut ui, &agent, cwd);
+    if let Some(path) = config::history_path(&|k| std::env::var(k).ok())
         && let Some(parent) = path.parent()
     {
         let _ = std::fs::create_dir_all(parent);
     }
-
-    if !std::io::stdin().is_terminal() {
-        // Entrada por pipe: cada linha vira uma tarefa, sem edição de linha.
+    if !stdin_tty {
         ui.set_interactive(false);
         ui.set_can_prompt(false);
         let stdin = std::io::stdin();
@@ -195,43 +178,31 @@ fn interactive(agent: &mut Agent, env: &dyn Fn(&str) -> Option<String>, cwd: &Pa
             if trimmed.is_empty() {
                 continue;
             }
-            if !process_input(trimmed, agent, &mut ui, cwd) {
+            if !process_input(trimmed, &mut agent, &mut ui, cwd) {
                 break;
             }
         }
         return ExitCode::SUCCESS;
     }
-
-    let mut editor = match rustyline::DefaultEditor::new() {
-        Ok(e) => e,
-        Err(e) => {
-            ui.error(&format!("não foi possível iniciar o editor de linha: {e}"));
-            return ExitCode::from(1);
-        }
-    };
-    if let Some(path) = &history_path {
-        let _ = editor.load_history(path);
-    }
-    let prompt = ui.prompt();
+    let stdin = std::io::stdin();
     loop {
-        match editor.readline(&prompt) {
-            Ok(line) => {
+        print!("{}", ui.prompt());
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        match stdin.read_line(&mut line) {
+            Ok(0) => {
+                println!();
+                ui.info("Até logo!");
+                break;
+            }
+            Ok(_) => {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
-                let _ = editor.add_history_entry(trimmed);
-                if !process_input(trimmed, agent, &mut ui, cwd) {
+                if !process_input(trimmed, &mut agent, &mut ui, cwd) {
                     break;
                 }
-            }
-            Err(ReadlineError::Interrupted) => {
-                ui.info("(Ctrl+C: linha cancelada. Use /sair ou Ctrl+D para encerrar.)");
-            }
-            Err(ReadlineError::Eof) => {
-                println!();
-                ui.info("Até logo!");
-                break;
             }
             Err(e) => {
                 ui.error(&format!("erro de leitura do terminal: {e}"));
@@ -239,157 +210,31 @@ fn interactive(agent: &mut Agent, env: &dyn Fn(&str) -> Option<String>, cwd: &Pa
             }
         }
     }
-    if let Some(path) = &history_path {
-        let _ = editor.save_history(path);
-    }
     ExitCode::SUCCESS
 }
 
-/// Trata uma linha digitada. Retorna `false` quando o usuário pediu para sair.
+/// Trata uma linha digitada no modo texto. Retorna `false` quando o usuário
+/// pediu para sair.
 fn process_input(line: &str, agent: &mut Agent, ui: &mut TerminalUi, cwd: &Path) -> bool {
     if line.starts_with('/') {
-        return handle_command(line, agent, ui, cwd);
+        let result = commands::execute_command(line, agent, cwd, None);
+        for message in result.messages {
+            match message.level {
+                MessageLevel::Info => ui.info(&message.text),
+                MessageLevel::Plain => ui.plain(&message.text),
+                MessageLevel::Error => ui.error(&message.text),
+            }
+        }
+        if result.cleared {
+            ui.reset_cost_tracking();
+        }
+        return !result.quit;
     }
-    if let Err(e) = agent.run_turn(line, ui) {
+    if let Err(e) = agent.run_turn(line, ui)
+        && !matches!(e, AgentError::Cancelled)
+    {
         ui.error(&e.to_string());
     }
     ui.plain("");
     true
-}
-
-fn handle_command(line: &str, agent: &mut Agent, ui: &mut TerminalUi, cwd: &Path) -> bool {
-    let mut parts = line.splitn(2, char::is_whitespace);
-    let command = parts.next().unwrap_or("");
-    let arg = parts.next().unwrap_or("").trim();
-    match command {
-        "/sair" | "/exit" | "/quit" => {
-            ui.info("Até logo!");
-            return false;
-        }
-        "/ajuda" | "/help" | "/?" => ui.plain(HELP_TEXT),
-        "/modelo" | "/model" => {
-            if arg.is_empty() {
-                ui.plain(&format!(
-                    "Modelo atual: {} (raciocínio: {})\n\n{MODELS_HELP}",
-                    agent.config().model,
-                    effort_label(agent)
-                ));
-            } else {
-                if arg.split_whitespace().count() > 1 {
-                    ui.error(&format!(
-                        "Informe apenas o nome do modelo, sem espaços (ex.: /modelo S5-nano). Recebido: \"{arg}\"."
-                    ));
-                    return true;
-                }
-                agent.set_model(arg);
-                ui.info(&format!(
-                    "Modelo alterado para {} (raciocínio: {}).",
-                    agent.config().model,
-                    effort_label(agent)
-                ));
-            }
-        }
-        "/esforco" | "/effort" => {
-            if arg.is_empty() {
-                let current = match agent.config().reasoning_effort {
-                    Some(e) => e.as_str().to_string(),
-                    None if agent.effective_effort().is_some() => {
-                        "padrão do servidor (xhigh no S5)".to_string()
-                    }
-                    None => "padrão do modelo".to_string(),
-                };
-                ui.plain(&format!(
-                    "Esforço de raciocínio: {current}\nOpções: none, minimal, low, medium, high, xhigh ou padrao (para voltar ao padrão do modelo).\nVale para modelos S5; o S5 usa xhigh quando nada é definido."
-                ));
-            } else if matches!(arg.to_lowercase().as_str(), "padrao" | "padrão" | "default") {
-                agent.set_reasoning_effort(None);
-                ui.info(&format!(
-                    "Esforço de raciocínio: padrão do modelo ({}).",
-                    effort_label(agent)
-                ));
-            } else if let Some(effort) = ReasoningEffort::parse(arg) {
-                agent.set_reasoning_effort(Some(effort));
-                ui.info(&format!(
-                    "Esforço de raciocínio alterado para {}.",
-                    effort.as_str()
-                ));
-            } else {
-                ui.error(&format!(
-                    "Esforço inválido: \"{arg}\". Use none, minimal, low, medium, high, xhigh ou padrao."
-                ));
-            }
-        }
-        "/raciocinio" | "/reasoning" => {
-            let show = !agent.config().show_reasoning;
-            agent.set_show_reasoning(show);
-            ui.set_show_reasoning(show);
-            ui.info(if show {
-                "Raciocínio visível: ligado (resumo no S5; texto puro no S5-nano)."
-            } else {
-                "Raciocínio visível: desligado."
-            });
-        }
-        "/auto" => {
-            let auto = !agent.auto_approve();
-            agent.set_auto_approve(auto);
-            ui.info(if auto {
-                "Modo automático ligado: write, edit, shell e acesso fora do projeto rodam sem confirmação."
-            } else {
-                "Modo automático desligado: write, edit, shell e acesso fora do projeto pedem confirmação."
-            });
-        }
-        "/limpar" | "/clear" => {
-            agent.reset();
-            ui.reset_cost_tracking();
-            ui.info(&format!(
-                "Conversa e estatísticas zeradas. Modelo: {}.",
-                agent.config().model
-            ));
-        }
-        "/custo" | "/stats" => {
-            ui.plain(&format_session_stats(agent, cwd));
-        }
-        other => {
-            ui.error(&format!(
-                "Comando desconhecido: {other}. Use /ajuda para ver os comandos."
-            ));
-        }
-    }
-    true
-}
-
-fn format_session_stats(agent: &Agent, _cwd: &Path) -> String {
-    let stats = agent.stats();
-    let usage = &stats.usage;
-    let mut tokens = format!(
-        "{} entrada{} · {} saída{}",
-        format_int(usage.input_tokens),
-        if usage.cached_tokens > 0 {
-            format!(" ({} em cache)", format_int(usage.cached_tokens))
-        } else {
-            String::new()
-        },
-        format_int(usage.output_tokens),
-        if usage.reasoning_tokens > 0 {
-            format!(" ({} de raciocínio)", format_int(usage.reasoning_tokens))
-        } else {
-            String::new()
-        }
-    );
-    if usage.total_tokens() == 0 {
-        tokens = "nenhum token usado ainda".to_string();
-    }
-    format!(
-        "Sessão atual\n  Modelo: {} (raciocínio: {})\n  Requisições ao modelo: {}\n  Tokens: {}\n  Custo estimado: {}{}",
-        agent.config().model,
-        effort_label(agent),
-        stats.requests,
-        tokens,
-        format_brl(stats.cost_brl),
-        if stats.cost_known {
-            ""
-        } else {
-            " (parcial: modelo sem preço tabelado)"
-        }
-    )
 }

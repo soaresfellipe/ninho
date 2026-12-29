@@ -1,8 +1,9 @@
 //! Testes de ponta a ponta do binário `ninho`, usando um servidor HTTP local
 //! no lugar da API da Maritaca (sem rede e sem chave real).
 
+use std::io::Write;
 use std::net::SocketAddr;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -833,4 +834,38 @@ fn resposta_final_vazia_apos_ferramenta_sai_com_codigo_1() {
     );
     assert_eq!(server.captured().len(), 2, "ferramenta + resposta final");
     assert!(stdout.trim().is_empty(), "stdout: {stdout:?}");
+}
+
+#[test]
+fn modo_texto_por_pipe_le_tarefas_e_encerra_com_sair() {
+    let server = MockServer::start(vec![(
+        200,
+        vec![("Content-Type", "text/event-stream".to_string())],
+        completed_sse(vec![message_item("Olá do pipe.")], 12, 5),
+    )]);
+    let dir = tempfile::tempdir().unwrap();
+    let config = empty_config(&dir);
+    let mut child = base_command(dir.path(), &config)
+        .env("MARITACA_API_KEY", "chave-falsa")
+        .env("NINHO_BASE_URL", server.base_url())
+        .env("NINHO_PLAIN", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"oi\n/sair\n").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(stdout.contains("Olá do pipe."), "stdout: {stdout}");
+    assert!(
+        !stdout.contains('\x1b'),
+        "sem escapes ANSI em pipe: {stdout:?}"
+    );
+    assert_eq!(server.captured().len(), 1, "uma requisição");
 }
