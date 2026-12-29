@@ -793,3 +793,44 @@ fn show_reasoning_em_p_separa_raciocinio_e_uso_em_linhas_distintas() {
         "raciocínio e uso não podem ficar na mesma linha: {stderr:?}"
     );
 }
+
+#[test]
+fn resposta_final_vazia_apos_ferramenta_sai_com_codigo_1() {
+    let call = function_call_item("c1", "list", &json!({"path": "."}));
+    let server = MockServer::start(vec![
+        (
+            200,
+            vec![("Content-Type", "text/event-stream".to_string())],
+            completed_sse(vec![call], 10, 5),
+        ),
+        (
+            200,
+            vec![("Content-Type", "text/event-stream".to_string())],
+            completed_sse(vec![message_item("")], 20, 8),
+        ),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let config = empty_config(&dir);
+    let out = base_command(dir.path(), &config)
+        .env("MARITACA_API_KEY", "chave-falsa")
+        .args([
+            "-p",
+            "liste o diretório",
+            "--model",
+            "S5-nano",
+            "--base-url",
+            &server.base_url(),
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
+    assert!(stderr.contains("vazia"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("● list ."),
+        "a ferramenta deve ter rodado antes: {stderr}"
+    );
+    assert_eq!(server.captured().len(), 2, "ferramenta + resposta final");
+    assert!(stdout.trim().is_empty(), "stdout: {stdout:?}");
+}

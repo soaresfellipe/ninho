@@ -82,7 +82,7 @@ ninho -p "Crie um README.md com instruções de uso do projeto" --auto
 
 O texto final do assistente vai para o stdout; o progresso das ferramentas, avisos e o uso de tokens vão para o stderr. Assim dá para usar em scripts: `ninho -p "..." --auto > resposta.txt`.
 
-Sem `--auto`, ferramentas que alteram arquivos, rodam comandos ou acessam caminhos fora do diretório do projeto ficam bloqueadas quando não há terminal interativo (e são pedidas na confirmação quando há). O `-p` retorna código diferente de zero se a resposta vier vazia (sem texto nem chamada de ferramenta) ou se o stream terminar antes de `response.completed` (resposta interrompida).
+Sem `--auto`, ferramentas que alteram arquivos, rodam comandos ou acessam caminhos fora do diretório do projeto ficam bloqueadas quando não há terminal interativo (e são pedidas na confirmação quando há). O `-p` retorna código diferente de zero se a resposta final vier vazia (inclusive depois de usar ferramentas) ou se o stream terminar antes de `response.completed` (resposta interrompida).
 
 ### Flags
 
@@ -125,9 +125,9 @@ As variantes `-br-sp` dos modelos Sabiá 4 custam 30% a mais. Os tokens de racio
 Detalhes:
 
 - Caminhos relativos são resolvidos a partir do diretório onde o `ninho` foi iniciado.
-- **Política de caminhos.** `read`, `list`, `grep`, `write` e `edit` só rodam sem confirmação quando o caminho resolvido fica dentro do diretório de trabalho. O `ninho` resolve `..`, caminhos absolutos e o destino real de links simbólicos e junções pelo caminho canônico: se o destino sair do projeto, a chamada pede confirmação com um aviso explícito. Em `-p` sem terminal e sem `--auto`, esse acesso é negado e o modelo recebe um erro claro. Essa política vale para as **ferramentas de arquivo**, não para o que um comando de `shell` faz: a ferramenta `shell` já pede confirmação sempre que não está em modo automático, mas o comando em si roda com as permissões do seu usuário e pode acessar outros diretórios. Em `write` para um arquivo existente, a prévia avisa que o arquivo será sobrescrito por completo e mostra o início do conteúdo atual.
+- **Política de caminhos.** `read`, `list`, `grep`, `write` e `edit` só rodam sem confirmação quando o caminho resolvido fica dentro do diretório de trabalho. O `ninho` resolve `..`, caminhos absolutos e o destino real de links simbólicos e junções pelo caminho canônico: se o destino sair do projeto, a chamada pede confirmação com um aviso explícito. Em `-p` sem terminal e sem `--auto`, esse acesso é negado e o modelo recebe um erro claro. Essa política vale para as **ferramentas de arquivo**, não para o que um comando de `shell` faz: a ferramenta `shell` já pede confirmação sempre que não está em modo automático, mas o comando em si roda com as permissões do seu usuário e pode acessar outros diretórios. Em `write` para um arquivo existente dentro do projeto, a prévia avisa que o arquivo será sobrescrito por completo e mostra o início do conteúdo atual. Para caminho **fora** do diretório do projeto, a prévia de `write` e `edit` não lê nem exibe o conteúdo do arquivo: mostra só o caminho canônico, o tamanho e a data de modificação, além da mudança proposta.
 - `edit` faz substituição exata; se o trecho aparecer mais de uma vez, pede mais contexto ou `replace_all: true`. Funciona em arquivos com quebras CRLF (inclusive trechos de várias linhas) e preserva o tipo de quebra de linha do arquivo ao gravar. Arquivos que não estão em UTF-8 válido são recusados para não corromper o conteúdo (use `write` ou converta antes).
-- `read` e `edit` recusam arquivos acima de 2 MB (`read` avisa e sugere `grep` ou `shell`; `edit` recusa). `read` em um diretório devolve um erro que indica usar `list`.
+- `read`, `edit` e `write` recusam arquivos acima de 2 MB (`read` avisa e sugere `grep` ou `shell`; `edit` e `write` recusam, inclusive sobrescrever um arquivo existente grande ou enviar conteúdo novo grande demais). O tamanho é checado via metadados antes de ler, e a leitura nunca carrega mais que o limite. `read` em um diretório devolve um erro que indica usar `list`.
 - `list` com `pattern` aceita apenas padrões relativos ao diretório consultado, sem `..` nem caminho absoluto.
 - `grep` respeita `.gitignore` mesmo fora de um repositório git, ignora arquivos ocultos/binários e limita a 200 ocorrências por chamada.
 - `shell` usa PowerShell no Windows (`pwsh -NoLogo -NoProfile -NonInteractive -Command ...`, com fallback para `powershell`) e `sh -c` no Linux/macOS. Comandos interativos não são suportados. O processo filho não recebe `MARITACA_API_KEY` nem nenhuma variável `NINHO_*`. O timeout padrão é 120 s (configurável até 600 s); ao estourar, o processo é encerrado junto com seus descendentes (árvore de processos) e o que já foi produzido é devolvido.
@@ -195,7 +195,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 ```
 
-O CI no GitHub Actions roda formatação, clippy, testes e build de release em `ubuntu-latest` e `windows-latest`.
+O CI no GitHub Actions roda formatação, clippy, testes e build de release em `ubuntu-latest` e `windows-latest`, além de um job com a versão mínima do Rust declarada em `Cargo.toml` (`rust-version = "1.88"`). Para manter essa MSRV, o `Cargo.lock` fixa `rustyline` 17.0.2 (a partir da 18 ele usa `File::lock`, estável só no Rust 1.89) e `windows-registry` 0.101.0 (a 0.100 exige Rust 1.95).
 
 Estrutura:
 

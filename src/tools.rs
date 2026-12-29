@@ -27,6 +27,7 @@ const MAX_OUTPUT_CHARS: usize = 60_000;
 const MAX_GREP_FILE_BYTES: u64 = 2_000_000;
 const MAX_READ_FILE_BYTES: u64 = 2_000_000;
 const MAX_EDIT_FILE_BYTES: u64 = 2_000_000;
+const MAX_WRITE_FILE_BYTES: u64 = 2_000_000;
 const MAX_SHELL_TIMEOUT_SECS: u64 = 600;
 /// Limites da prévia de confirmação; o que for omitido é avisado explicitamente.
 const PREVIEW_MAX_LINES: usize = 40;
@@ -261,6 +262,22 @@ pub fn outside_cwd_paths(name: &str, args: &Value, cwd: &Path) -> Vec<String> {
     vec![raw]
 }
 
+/// Lê o arquivo somente se ele couber em `max_bytes`. Acima do limite devolve
+/// `Ok(None)` sem carregar o conteúdo na memória.
+fn read_within_limit(path: &Path, max_bytes: u64) -> std::io::Result<Option<Vec<u8>>> {
+    let file = fs::File::open(path)?;
+    if file.metadata()?.len() > max_bytes {
+        return Ok(None);
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Ok(None);
+    }
+    Ok(Some(buf))
+}
+
 fn arg_str(args: &Value, key: &str) -> Result<String, ToolOutcome> {
     match args.get(key).and_then(Value::as_str) {
         Some(s) => Ok(s.to_string()),
@@ -335,22 +352,15 @@ fn tool_read(args: &Value, ctx: &ToolContext) -> ToolOutcome {
             "{shown} é um diretório; use a ferramenta list para ver seu conteúdo."
         ));
     }
-    match fs::metadata(&path) {
-        Ok(meta) if meta.len() > MAX_READ_FILE_BYTES => {
+    let bytes = match read_within_limit(&path, MAX_READ_FILE_BYTES) {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             return ToolOutcome::err(format!(
-                "{shown} é grande demais para read ({} bytes; limite de {MAX_READ_FILE_BYTES} bytes). \
-                 Use grep ou a ferramenta shell para inspecionar partes do arquivo.",
-                meta.len()
+                "{shown} é grande demais para read ({size} bytes; limite de {MAX_READ_FILE_BYTES} bytes). \
+                 Use grep ou a ferramenta shell para inspecionar partes do arquivo."
             ));
         }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return ToolOutcome::err(format!("Arquivo não encontrado: {shown}"));
-        }
-        Err(e) => return ToolOutcome::err(format!("Não foi possível ler {shown}: {e}")),
-    }
-    let bytes = match fs::read(&path) {
-        Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return ToolOutcome::err(format!("Arquivo não encontrado: {shown}"));
         }
@@ -420,6 +430,25 @@ fn tool_write(args: &Value, ctx: &ToolContext) -> ToolOutcome {
             "{shown} é um diretório; informe o caminho de um arquivo."
         ));
     }
+    if content.len() as u64 > MAX_WRITE_FILE_BYTES {
+        return ToolOutcome::err(format!(
+            "Conteúdo grande demais para write ({} bytes; limite de {MAX_WRITE_FILE_BYTES} bytes).",
+            content.len()
+        ));
+    }
+    match fs::metadata(&path) {
+        Ok(meta) => {
+            if meta.len() > MAX_WRITE_FILE_BYTES {
+                return ToolOutcome::err(format!(
+                    "{shown} já existe e é grande demais para write ({} bytes; limite de {MAX_WRITE_FILE_BYTES} bytes). \
+                     Sobrescrevê-lo por write destruiria o conteúdo; use edit.",
+                    meta.len()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return ToolOutcome::err(format!("Não foi possível verificar {shown}: {e}")),
+    }
     let existed = path.exists();
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -475,21 +504,14 @@ fn tool_edit(args: &Value, ctx: &ToolContext) -> ToolOutcome {
             "{shown} é um diretório; informe o caminho de um arquivo."
         ));
     }
-    match fs::metadata(&path) {
-        Ok(meta) if meta.len() > MAX_EDIT_FILE_BYTES => {
+    let bytes = match read_within_limit(&path, MAX_EDIT_FILE_BYTES) {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             return ToolOutcome::err(format!(
-                "{shown} é grande demais para edit ({} bytes; limite de {MAX_EDIT_FILE_BYTES} bytes).",
-                meta.len()
+                "{shown} é grande demais para edit ({size} bytes; limite de {MAX_EDIT_FILE_BYTES} bytes)."
             ));
         }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return ToolOutcome::err(format!("Arquivo não encontrado: {shown}"));
-        }
-        Err(e) => return ToolOutcome::err(format!("Não foi possível ler {shown}: {e}")),
-    }
-    let bytes = match fs::read(&path) {
-        Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return ToolOutcome::err(format!("Arquivo não encontrado: {shown}"));
         }
@@ -1068,10 +1090,119 @@ fn preview_block(lines: &mut Vec<String>, prefix: &str, text: &str, max_lines: u
     }
 }
 
+/// Caminho canônico em formato de exibição (sem o prefixo `\\?\` do Windows).
+fn canonical_display(path: &Path) -> String {
+    let canonical = canonicalize_lenient(path);
+    let shown = canonical.to_string_lossy().replace('\\', "/");
+    if let Some(rest) = shown.strip_prefix("//?/UNC/") {
+        format!("//{rest}")
+    } else if let Some(rest) = shown.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        shown
+    }
+}
+
+/// Converte dias desde 1970-01-01 para (ano, mês, dia) do calendário gregoriano.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { y + 1 } else { y }, month, day)
+}
+
+/// Data de modificação em UTC, no formato `AAAA-MM-DD HH:MM:SS UTC`.
+fn format_modified(modified: std::io::Result<std::time::SystemTime>) -> String {
+    let Ok(time) = modified else {
+        return "desconhecida".to_string();
+    };
+    let Ok(duration) = time.duration_since(std::time::UNIX_EPOCH) else {
+        return "desconhecida".to_string();
+    };
+    let secs = duration.as_secs();
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        rem / 3_600,
+        (rem % 3_600) / 60,
+        rem % 60
+    )
+}
+
+/// Metadados de um arquivo fora do diretório do projeto: caminho canônico,
+/// tamanho e data de modificação. O conteúdo não é lido antes da confirmação.
+fn push_outside_metadata(lines: &mut Vec<String>, path: &Path, max_bytes: u64) {
+    lines.push(format!("  caminho canônico: {}", canonical_display(path)));
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => lines.push("  (é um diretório)".to_string()),
+        Ok(meta) => {
+            lines.push(format!("  tamanho: {} bytes", meta.len()));
+            lines.push(format!(
+                "  modificado em: {}",
+                format_modified(meta.modified())
+            ));
+            if meta.len() > max_bytes {
+                lines.push(format!(
+                    "  (acima do limite de {max_bytes} bytes; a operação será recusada)"
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            lines.push("  (arquivo ainda não existe)".to_string());
+        }
+        Err(e) => lines.push(format!("  (não foi possível obter metadados: {e})")),
+    }
+}
+
 /// Contexto do arquivo atual ao redor do trecho que `edit` vai substituir.
+/// Só é chamado para arquivos dentro do diretório do projeto.
 fn add_edit_context(lines: &mut Vec<String>, path: &Path, shown: &str, old: &str) {
-    let Ok(bytes) = fs::read(path) else { return };
-    if bytes.len() as u64 > MAX_EDIT_FILE_BYTES || bytes.contains(&0) {
+    let meta = match fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => {
+            lines.push(format!("  ({shown} é um diretório)"));
+            return;
+        }
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            lines.push(format!("  (o arquivo {shown} ainda não existe)"));
+            return;
+        }
+        Err(e) => {
+            lines.push(format!(
+                "  (não foi possível obter metadados de {shown}: {e})"
+            ));
+            return;
+        }
+    };
+    if meta.len() > MAX_EDIT_FILE_BYTES {
+        lines.push(format!(
+            "  (arquivo atual com {} bytes, acima do limite de {MAX_EDIT_FILE_BYTES} bytes: conteúdo não exibido e edit será recusado)",
+            meta.len()
+        ));
+        return;
+    }
+    let bytes = match read_within_limit(path, MAX_EDIT_FILE_BYTES) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            lines.push(format!(
+                "  (arquivo atual acima do limite de {MAX_EDIT_FILE_BYTES} bytes: conteúdo não exibido e edit será recusado)"
+            ));
+            return;
+        }
+        Err(e) => {
+            lines.push(format!("  (não foi possível ler {shown}: {e})"));
+            return;
+        }
+    };
+    if bytes.contains(&0) {
         lines.push(format!(
             "  (conteúdo atual de {shown} não pôde ser exibido na prévia)"
         ));
@@ -1117,72 +1248,108 @@ fn add_edit_context(lines: &mut Vec<String>, path: &Path, shown: &str, old: &str
     }
 }
 
-/// Prévia para o pedido de confirmação (write/edit/shell e caminhos fora do projeto).
-pub fn preview_call(name: &str, args: &Value, cwd: &Path) -> String {
+fn preview_write(lines: &mut Vec<String>, args: &Value, cwd: &Path) {
     let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
-    let mut lines: Vec<String> = Vec::new();
-    match name {
-        "write" => {
-            let raw = raw_tool_path(args);
-            let path = resolve_path(cwd, &raw);
-            let shown = display_path(cwd, &path);
-            if !is_within_cwd(cwd, &path) {
-                lines.push(format!(
-                    "⚠ ATENÇÃO: caminho FORA do diretório do projeto: {raw}"
-                ));
-            }
-            if path.is_file() {
-                let meta = fs::metadata(&path);
-                let total_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-                let current = fs::read(&path).ok();
-                let text = current
-                    .as_ref()
-                    .map(|b| String::from_utf8_lossy(b).into_owned());
-                let total_lines = text.as_deref().map(|t| t.lines().count()).unwrap_or(0);
-                lines.push(format!(
-                    "⚠ O arquivo {shown} já existe ({total_bytes} bytes, {total_lines} linhas) e será SOBRESCRITO por completo."
-                ));
-                match text {
-                    Some(t) => {
-                        let all: Vec<&str> = t.lines().collect();
-                        if all.is_empty() {
-                            lines.push("  (arquivo atual vazio)".to_string());
-                        } else {
-                            lines.push("  --- conteúdo atual (início) ---".to_string());
-                            for line in all.iter().take(PREVIEW_EXISTING_LINES) {
-                                push_preview_line(&mut lines, "  -", line);
-                            }
-                            if all.len() > PREVIEW_EXISTING_LINES {
-                                lines.push(format!(
-                                    "  … ({} linhas atuais omitidas de {})",
-                                    all.len() - PREVIEW_EXISTING_LINES,
-                                    all.len()
-                                ));
-                            }
+    let raw = raw_tool_path(args);
+    let path = resolve_path(cwd, &raw);
+    let shown = display_path(cwd, &path);
+    let content = s("content");
+
+    if !is_within_cwd(cwd, &path) {
+        lines.push(format!(
+            "⚠ ATENÇÃO: caminho FORA do diretório do projeto: {raw}"
+        ));
+        lines.push(
+            "  O conteúdo atual do arquivo não é exibido antes da confirmação (arquivo fora do projeto)."
+                .to_string(),
+        );
+        push_outside_metadata(lines, &path, MAX_WRITE_FILE_BYTES);
+    } else if path.is_file() {
+        let meta = fs::metadata(&path).ok();
+        let total_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let modified = meta
+            .as_ref()
+            .map(|m| format_modified(m.modified()))
+            .unwrap_or_else(|| "desconhecida".to_string());
+        lines.push(format!(
+            "⚠ O arquivo {shown} já existe ({total_bytes} bytes) e será SOBRESCRITO por completo."
+        ));
+        lines.push(format!("  modificado em: {modified}"));
+        if total_bytes > MAX_WRITE_FILE_BYTES {
+            lines.push(format!(
+                "  (arquivo atual acima do limite de {MAX_WRITE_FILE_BYTES} bytes: conteúdo não exibido e write será recusado)"
+            ));
+        } else {
+            match read_within_limit(&path, MAX_WRITE_FILE_BYTES) {
+                Ok(Some(bytes)) => {
+                    let text = String::from_utf8_lossy(&bytes);
+                    let all: Vec<&str> = text.lines().collect();
+                    if all.is_empty() {
+                        lines.push("  (arquivo atual vazio)".to_string());
+                    } else {
+                        lines.push("  --- conteúdo atual (início) ---".to_string());
+                        for line in all.iter().take(PREVIEW_EXISTING_LINES) {
+                            push_preview_line(lines, "  -", line);
+                        }
+                        if all.len() > PREVIEW_EXISTING_LINES {
+                            lines.push(format!(
+                                "  … ({} linhas atuais omitidas de {})",
+                                all.len() - PREVIEW_EXISTING_LINES,
+                                all.len()
+                            ));
                         }
                     }
-                    None => lines.push("  (não foi possível ler o conteúdo atual)".to_string()),
                 }
+                Ok(None) => lines.push(format!(
+                    "  (arquivo atual acima do limite de {MAX_WRITE_FILE_BYTES} bytes: conteúdo não exibido e write será recusado)"
+                )),
+                Err(e) => lines.push(format!("  (não foi possível ler o conteúdo atual: {e})")),
             }
-            lines.push("  --- conteúdo novo ---".to_string());
-            preview_block(&mut lines, "+", s("content"), PREVIEW_MAX_LINES);
         }
-        "edit" => {
-            let raw = raw_tool_path(args);
-            let path = resolve_path(cwd, &raw);
-            let shown = display_path(cwd, &path);
-            if !is_within_cwd(cwd, &path) {
-                lines.push(format!(
-                    "⚠ ATENÇÃO: caminho FORA do diretório do projeto: {raw}"
-                ));
-            }
-            add_edit_context(&mut lines, &path, &shown, s("old_string"));
-            preview_block(&mut lines, "-", s("old_string"), PREVIEW_MAX_LINES);
-            preview_block(&mut lines, "+", s("new_string"), PREVIEW_MAX_LINES);
-        }
-        "shell" => {
-            preview_block(&mut lines, "$", s("command"), PREVIEW_MAX_LINES);
-        }
+    }
+    if content.len() as u64 > MAX_WRITE_FILE_BYTES {
+        lines.push(format!(
+            "  ⚠ conteúdo novo com {} bytes, acima do limite de {MAX_WRITE_FILE_BYTES} bytes: write será recusado.",
+            content.len()
+        ));
+    }
+    lines.push("  --- conteúdo novo ---".to_string());
+    preview_block(lines, "+", content, PREVIEW_MAX_LINES);
+}
+
+fn preview_edit(lines: &mut Vec<String>, args: &Value, cwd: &Path) {
+    let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
+    let raw = raw_tool_path(args);
+    let path = resolve_path(cwd, &raw);
+    let shown = display_path(cwd, &path);
+    if !is_within_cwd(cwd, &path) {
+        lines.push(format!(
+            "⚠ ATENÇÃO: caminho FORA do diretório do projeto: {raw}"
+        ));
+        lines.push(
+            "  O conteúdo atual do arquivo não é exibido antes da confirmação (arquivo fora do projeto)."
+                .to_string(),
+        );
+        push_outside_metadata(lines, &path, MAX_EDIT_FILE_BYTES);
+    } else {
+        add_edit_context(lines, &path, &shown, s("old_string"));
+    }
+    preview_block(lines, "-", s("old_string"), PREVIEW_MAX_LINES);
+    preview_block(lines, "+", s("new_string"), PREVIEW_MAX_LINES);
+}
+
+/// Prévia para o pedido de confirmação (write/edit/shell e caminhos fora do projeto).
+pub fn preview_call(name: &str, args: &Value, cwd: &Path) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    match name {
+        "write" => preview_write(&mut lines, args, cwd),
+        "edit" => preview_edit(&mut lines, args, cwd),
+        "shell" => preview_block(
+            &mut lines,
+            "$",
+            args.get("command").and_then(Value::as_str).unwrap_or(""),
+            PREVIEW_MAX_LINES,
+        ),
         _ => {
             // read/list/grep fora do projeto: só o cabeçalho de atenção.
             if !is_mutating_tool(name) {
@@ -1699,7 +1866,7 @@ mod tests {
     }
 
     #[test]
-    fn read_e_edit_recusam_arquivos_grandes_demais() {
+    fn read_edit_e_write_recusam_arquivos_grandes_demais() {
         let (dir, ctx) = setup();
         let big = vec![b'a'; (MAX_READ_FILE_BYTES + 1) as usize];
         fs::write(dir.path().join("grande.txt"), &big).unwrap();
@@ -1715,6 +1882,100 @@ mod tests {
         );
         assert!(!res.success);
         assert!(res.content.contains("grande demais"), "{}", res.content);
+
+        // write: sobrescrever um arquivo grande existente é recusado e o arquivo fica intacto.
+        let res = execute_tool(
+            "write",
+            &json!({"path": "grande.txt", "content": "pequeno"}),
+            &ctx,
+        );
+        assert!(!res.success, "{}", res.content);
+        assert!(res.content.contains("grande demais"), "{}", res.content);
+        assert_eq!(
+            fs::metadata(dir.path().join("grande.txt")).unwrap().len(),
+            big.len() as u64
+        );
+
+        // write: conteúdo novo acima do limite é recusado.
+        let huge = "b".repeat((MAX_WRITE_FILE_BYTES + 1) as usize);
+        let res = execute_tool(
+            "write",
+            &json!({"path": "novo_grande.txt", "content": huge}),
+            &ctx,
+        );
+        assert!(!res.success, "{}", res.content);
+        assert!(res.content.contains("grande demais"), "{}", res.content);
+        assert!(!dir.path().join("novo_grande.txt").exists());
+    }
+
+    #[test]
+    fn read_within_limit_nao_carrega_arquivo_acima_do_limite() {
+        let (dir, ctx) = setup();
+        fs::write(dir.path().join("ok.txt"), b"12345").unwrap();
+        fs::write(dir.path().join("grande.txt"), vec![b'x'; 11]).unwrap();
+        assert_eq!(
+            read_within_limit(&ctx.cwd.join("ok.txt"), 5).unwrap(),
+            Some(b"12345".to_vec())
+        );
+        assert_eq!(
+            read_within_limit(&ctx.cwd.join("grande.txt"), 10).unwrap(),
+            None
+        );
+        let err = read_within_limit(&ctx.cwd.join("nao_existe.txt"), 10).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn preview_nao_exibe_conteudo_de_arquivo_acima_do_limite() {
+        let (dir, ctx) = setup();
+        let mut big = vec![b'z'; (MAX_EDIT_FILE_BYTES + 1) as usize];
+        big.extend_from_slice(b"\nMARCADOR-GIGANTE\n");
+        fs::write(dir.path().join("grande.txt"), &big).unwrap();
+
+        let prev = preview_call(
+            "write",
+            &json!({"path": "grande.txt", "content": "novo"}),
+            &ctx.cwd,
+        );
+        assert!(prev.contains("já existe"), "{prev}");
+        assert!(prev.contains("acima do limite"), "{prev}");
+        assert!(prev.contains("write será recusado"), "{prev}");
+        assert!(!prev.contains("conteúdo atual (início)"), "{prev}");
+        assert!(!prev.contains("zzzz"), "{prev}");
+
+        let prev = preview_call(
+            "edit",
+            &json!({"path": "grande.txt", "old_string": "MARCADOR-GIGANTE", "new_string": "x"}),
+            &ctx.cwd,
+        );
+        assert!(prev.contains("acima do limite"), "{prev}");
+        assert!(prev.contains("edit será recusado"), "{prev}");
+        assert!(!prev.contains("contexto atual"), "{prev}");
+        assert!(!prev.contains("zzzz"), "{prev}");
+        assert!(prev.contains("- MARCADOR-GIGANTE"), "{prev}");
+        assert!(prev.contains("+ x"), "{prev}");
+    }
+
+    #[test]
+    fn data_de_modificacao_e_caminho_canonico_sao_formatados() {
+        use std::time::{Duration, UNIX_EPOCH};
+        assert_eq!(format_modified(Ok(UNIX_EPOCH)), "1970-01-01 00:00:00 UTC");
+        assert_eq!(
+            format_modified(Ok(UNIX_EPOCH + Duration::from_secs(1_700_000_000))),
+            "2023-11-14 22:13:20 UTC"
+        );
+        assert_eq!(
+            format_modified(Err(std::io::Error::other("sem data"))),
+            "desconhecida"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("fora.txt");
+        fs::write(&file, "x").unwrap();
+        let shown = canonical_display(&file);
+        assert!(shown.ends_with("fora.txt"), "{shown}");
+        assert!(!shown.contains("//?/"), "{shown}");
+        assert!(!shown.contains('\\'), "{shown}");
     }
 
     #[test]
@@ -1900,25 +2161,65 @@ mod tests {
     }
 
     #[test]
-    fn preview_para_caminho_fora_do_cwd_avisa() {
+    fn preview_para_caminho_fora_do_cwd_mostra_so_metadados_sem_conteudo() {
         let root = tempfile::tempdir().unwrap();
         let cwd = root.path().join("proj");
         fs::create_dir_all(&cwd).unwrap();
         let outside = root.path().join("fora.txt");
-        fs::write(&outside, "conteúdo fora\n").unwrap();
+        let secret = "CONTEUDO-ATUAL-EXTERNO-777";
+        fs::write(&outside, format!("{secret}\nsegunda linha\n")).unwrap();
+        let size = fs::metadata(&outside).unwrap().len();
+        let size_line = format!("tamanho: {size} bytes");
         let raw = "../fora.txt";
 
         let prev = preview_call("write", &json!({"path": raw, "content": "x"}), &cwd);
         assert!(prev.contains("FORA do diretório do projeto"), "{prev}");
         assert!(prev.contains(raw), "{prev}");
-        assert!(prev.contains("- conteúdo fora"), "{prev}");
+        assert!(prev.contains("caminho canônico:"), "{prev}");
+        assert!(
+            prev.contains("fora.txt") && prev.contains("proj"),
+            "caminho canônico completo: {prev}"
+        );
+        assert!(prev.contains(&size_line), "{prev}");
+        assert!(
+            prev.contains("modificado em: ") && prev.contains(" UTC"),
+            "{prev}"
+        );
+        assert!(
+            !prev.contains(secret),
+            "prévia externa não pode ler conteúdo: {prev}"
+        );
+        assert!(!prev.contains("conteúdo atual (início)"), "{prev}");
+        assert!(!prev.contains("segunda linha"), "{prev}");
+        assert!(prev.contains("+ x"), "{prev}");
 
+        // edit fora do projeto: sem contexto/conteúdo, só metadados e a mudança proposta.
         let prev = preview_call(
             "edit",
-            &json!({"path": raw, "old_string": "fora", "new_string": "dentro"}),
+            &json!({"path": raw, "old_string": "segunda linha", "new_string": "terceira linha"}),
             &cwd,
         );
         assert!(prev.contains("FORA do diretório do projeto"), "{prev}");
+        assert!(prev.contains("caminho canônico:"), "{prev}");
+        assert!(prev.contains(&size_line), "{prev}");
+        assert!(prev.contains("modificado em: "), "{prev}");
+        assert!(
+            !prev.contains(secret),
+            "prévia externa não pode ler conteúdo: {prev}"
+        );
+        assert!(!prev.contains("contexto atual"), "{prev}");
+        assert!(prev.contains("- segunda linha"), "{prev}");
+        assert!(prev.contains("+ terceira linha"), "{prev}");
+
+        // destino externo que ainda não existe: só metadados do caminho canônico.
+        let prev = preview_call(
+            "write",
+            &json!({"path": "../novo.txt", "content": "novo"}),
+            &cwd,
+        );
+        assert!(prev.contains("FORA do diretório do projeto"), "{prev}");
+        assert!(prev.contains("caminho canônico:"), "{prev}");
+        assert!(prev.contains("arquivo ainda não existe"), "{prev}");
 
         let prev = preview_call("read", &json!({"path": raw}), &cwd);
         assert!(prev.contains("FORA do diretório do projeto"), "{prev}");

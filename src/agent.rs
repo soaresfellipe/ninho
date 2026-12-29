@@ -1261,6 +1261,42 @@ mod tests {
     }
 
     #[test]
+    fn previa_de_write_fora_do_cwd_nao_le_nem_mostra_conteudo_externo() {
+        let (root, cwd, segredo) = fora_do_projeto();
+        let args = json!({"path": "../fora.txt", "content": "novo conteúdo\n"}).to_string();
+        let client = ScriptedClient::new(vec![
+            Ok(call_completion(vec![("c1", "write", &args)], false)),
+            Ok(message_completion("ok", 100, 10)),
+        ]);
+        let mut agent = Agent::new(Box::new(client), agent_config(&cwd));
+        let mut ui = TestUi::new(true);
+        ui.approvals.push_back(ApprovalDecision::Deny);
+        agent.run_turn("escreva", &mut ui).unwrap();
+
+        let preview = &ui.approval_requests[0].2;
+        assert!(
+            preview.contains("FORA do diretório do projeto"),
+            "{preview}"
+        );
+        assert!(preview.contains("caminho canônico:"), "{preview}");
+        assert!(preview.contains("tamanho:"), "{preview}");
+        assert!(preview.contains("modificado em:"), "{preview}");
+        assert!(preview.contains("+ novo conteúdo"), "{preview}");
+        assert!(
+            !preview.contains(&segredo),
+            "a prévia externa não pode mostrar o conteúdo atual: {preview}"
+        );
+        assert!(!preview.contains("conteúdo atual (início)"), "{preview}");
+        assert!(ui.tool_results[0].2.contains("negada"));
+        assert!(
+            std::fs::read_to_string(root.path().join("fora.txt"))
+                .unwrap()
+                .contains(&segredo),
+            "o arquivo externo não pode ser alterado quando negado"
+        );
+    }
+
+    #[test]
     fn fora_do_cwd_com_auto_e_permitido() {
         let (_root, cwd, segredo) = fora_do_projeto();
         let (ui, results, _) = run_read_outside(&cwd, "../fora.txt", false, true, vec![]);
