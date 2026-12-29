@@ -2,6 +2,7 @@
 name = "ninho"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 description = "Agente de código no terminal para os modelos da Maritaca AI"
 license = "MIT"
 repository = "https://github.com/soaresfellipe/ninho"
@@ -10,5 +11,19 @@ keywords = ["agent", "cli", "maritaca", "llm"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+glob = "0.3.4"
+ignore = "0.4.35"
+regex = "1.13.2"
+reqwest = { version = "0.13.6", default-features = false, features = ["blocking", "json", "rustls", "system-proxy"] }
+rustyline = "19.0.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2.3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.177"
 
 [dev-dependencies]
+tempfile = "3.27.0"
+tiny_http = "0.12.2"

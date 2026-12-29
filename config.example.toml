@@ -1,0 +1,35 @@
+# Exemplo de configuração do ninho.
+# Copie para:
+#   Windows:  %APPDATA%\ninho\config.toml
+#   Linux/macOS: ~/.config/ninho/config.toml (ou $XDG_CONFIG_HOME/ninho/config.toml)
+# Também é possível apontar outro caminho com a variável NINHO_CONFIG.
+# Variáveis de ambiente e flags da linha de comando têm prioridade sobre este arquivo.
+# Chaves desconhecidas neste arquivo são erro de configuração (código 2).
+
+# Modelo usado pela sessão. Padrão: "S5".
+# Outros: "S5-br-sp", "S5-nano", "sabia-4-thinking", "sabia-4", "sabiazinho-4".
+model = "S5"
+
+# Esforço de raciocínio dos modelos S5: "none", "minimal", "low", "medium", "high" ou "xhigh".
+# Se omitido, o servidor usa o padrão do modelo (xhigh no S5).
+# reasoning_effort = "medium"
+
+# Limite máximo de tokens de saída por resposta. Se omitido, vale o padrão do modelo.
+# Lembre que os tokens de raciocínio contam dentro desse limite.
+# max_output_tokens = 16384
+
+# Mostra o raciocínio no terminal (resumo no S5; texto puro no S5-nano).
+# show_reasoning = false
+
+# Não pede confirmação antes de write, edit, shell e acesso a caminhos fora do projeto.
+# auto_approve = false
+
+# Tempo máximo (em segundos, 1 a 600) de cada comando da ferramenta shell.
+# Ao estourar, o comando e seus descendentes são encerrados.
+# shell_timeout_secs = 120
+
+# Prefira definir a chave pela variável de ambiente MARITACA_API_KEY.
+# api_key = "sua-chave-aqui"
+
+# URL base da API (útil apenas para testes ou proxies).
+# base_url = "https://chat.maritaca.ai/api"

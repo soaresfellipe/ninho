@@ -1,0 +1,1322 @@
+//! Loop do agente: envia o histórico, executa ferramentas pedidas pelo modelo
+//! (com confirmação para write/edit/shell) e devolve os resultados até a resposta final.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::client::{
+    ClientError, Completion, LlmClient, ReasoningOptions, ResponsesRequest, StreamEvent,
+};
+use crate::config::{Config, ReasoningEffort};
+use crate::instructions::{build_instructions, load_agents_instructions};
+use crate::tools::{
+    ToolContext, ToolOutcome, describe_call, execute_tool, is_mutating_tool, outside_cwd_paths,
+    preview_call, tool_definitions,
+};
+use crate::usage::{TokenUsage, pricing_for};
+
+pub const DEFAULT_MAX_ITERATIONS: usize = 60;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    Allow,
+    Deny,
+    AlwaysAllow,
+}
+
+/// Interface entre o agente e a apresentação no terminal.
+pub trait Ui {
+    /// Se é possível perguntar ao usuário (stdin interativo).
+    fn can_prompt(&self) -> bool;
+    /// Chamado antes de cada requisição ao modelo.
+    fn on_request_start(&mut self);
+    fn on_text_delta(&mut self, text: &str);
+    fn on_reasoning_delta(&mut self, text: &str);
+    /// Fim de uma resposta do modelo (antes de executar ferramentas ou encerrar).
+    fn on_step_end(&mut self);
+    fn on_tool_call(&mut self, description: &str);
+    fn on_tool_result(&mut self, name: &str, outcome: &ToolOutcome);
+    fn approve(&mut self, name: &str, description: &str, preview: &str) -> ApprovalDecision;
+    fn on_usage(&mut self, usage: &TokenUsage, session: &SessionStats);
+    fn on_incomplete(&mut self);
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionStats {
+    pub usage: TokenUsage,
+    pub cost_brl: f64,
+    /// `false` quando algum modelo usado não tem preço conhecido (custo parcial).
+    pub cost_known: bool,
+    pub requests: u32,
+}
+
+impl SessionStats {
+    pub fn new() -> Self {
+        Self {
+            cost_known: true,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentConfig {
+    pub model: String,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub max_output_tokens: Option<u32>,
+    pub show_reasoning: bool,
+    pub auto_approve: bool,
+    pub cwd: PathBuf,
+    pub shell_timeout: Duration,
+    pub instructions: String,
+    pub max_iterations: usize,
+}
+
+impl AgentConfig {
+    /// Monta a configuração do agente a partir da configuração do app, lendo
+    /// `AGENTS.md` do diretório de trabalho e dos diretórios acima.
+    pub fn from_config(config: &Config, cwd: PathBuf) -> Self {
+        let agents = load_agents_instructions(&cwd);
+        let instructions = build_instructions(&cwd, &agents);
+        Self {
+            model: config.model.clone(),
+            reasoning_effort: config.reasoning_effort,
+            max_output_tokens: config.max_output_tokens,
+            show_reasoning: config.show_reasoning,
+            auto_approve: config.auto_approve,
+            cwd,
+            shell_timeout: config.shell_timeout,
+            instructions,
+            max_iterations: DEFAULT_MAX_ITERATIONS,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum AgentError {
+    Client(ClientError),
+    MaxIterations(usize),
+}
+
+impl fmt::Display for AgentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AgentError::Client(e) => write!(f, "{e}"),
+            AgentError::MaxIterations(n) => write!(
+                f,
+                "O agente atingiu o limite de {n} iterações sem terminar a tarefa. \
+                 Isso pode indicar um laço repetindo ferramentas; tente dividir a tarefa em partes menores."
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AgentError {}
+
+impl From<ClientError> for AgentError {
+    fn from(value: ClientError) -> Self {
+        AgentError::Client(value)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnResult {
+    pub text: String,
+    pub usage: TokenUsage,
+    pub iterations: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCall {
+    call_id: String,
+    name: String,
+    arguments: String,
+}
+
+pub struct Agent {
+    client: Box<dyn LlmClient>,
+    config: AgentConfig,
+    history: Vec<Value>,
+    stats: SessionStats,
+}
+
+impl Agent {
+    pub fn new(client: Box<dyn LlmClient>, config: AgentConfig) -> Self {
+        Self {
+            client,
+            config,
+            history: Vec::new(),
+            stats: SessionStats::new(),
+        }
+    }
+
+    pub fn config(&self) -> &AgentConfig {
+        &self.config
+    }
+
+    pub fn history(&self) -> &[Value] {
+        &self.history
+    }
+
+    pub fn stats(&self) -> &SessionStats {
+        &self.stats
+    }
+
+    pub fn set_model(&mut self, model: impl Into<String>) {
+        self.config.model = model.into();
+    }
+
+    pub fn set_reasoning_effort(&mut self, effort: Option<ReasoningEffort>) {
+        self.config.reasoning_effort = effort;
+    }
+
+    pub fn set_show_reasoning(&mut self, show: bool) {
+        self.config.show_reasoning = show;
+    }
+
+    pub fn set_auto_approve(&mut self, auto: bool) {
+        self.config.auto_approve = auto;
+    }
+
+    pub fn auto_approve(&self) -> bool {
+        self.config.auto_approve
+    }
+
+    /// Limpa a conversa e as estatísticas da sessão.
+    pub fn reset(&mut self) {
+        self.history.clear();
+        self.stats = SessionStats::new();
+    }
+
+    /// Esforço de raciocínio que será efetivamente usado neste modelo
+    /// (S5 usa `xhigh` quando nada foi configurado).
+    pub fn effective_effort(&self) -> Option<ReasoningEffort> {
+        if is_s5_model(&self.config.model) {
+            Some(
+                self.config
+                    .reasoning_effort
+                    .unwrap_or(ReasoningEffort::Xhigh),
+            )
+        } else {
+            None
+        }
+    }
+
+    pub fn build_request(&self) -> ResponsesRequest {
+        let reasoning = if is_s5_model(&self.config.model) {
+            match (self.config.reasoning_effort, self.config.show_reasoning) {
+                (None, false) => None,
+                (effort, show) => Some(ReasoningOptions {
+                    effort: effort
+                        .unwrap_or(ReasoningEffort::Xhigh)
+                        .as_str()
+                        .to_string(),
+                    summary: if show { Some("auto".to_string()) } else { None },
+                }),
+            }
+        } else {
+            None
+        };
+        ResponsesRequest {
+            model: self.config.model.clone(),
+            input: self.history.clone(),
+            instructions: Some(self.config.instructions.clone()),
+            tools: tool_definitions(),
+            stream: true,
+            store: false,
+            include: vec!["reasoning.encrypted_content".to_string()],
+            reasoning,
+            max_output_tokens: self.config.max_output_tokens,
+        }
+    }
+
+    /// Executa uma rodada completa: envia a mensagem do usuário, roda as
+    /// ferramentas pedidas pelo modelo (tantas vezes quanto necessário) e
+    /// retorna quando o modelo responde sem pedir ferramenta.
+    pub fn run_turn(
+        &mut self,
+        user_input: &str,
+        ui: &mut dyn Ui,
+    ) -> Result<TurnResult, AgentError> {
+        self.history
+            .push(json!({"role": "user", "content": user_input}));
+        let mut turn_usage = TokenUsage::default();
+
+        for iteration in 0..self.config.max_iterations {
+            let request = self.build_request();
+            ui.on_request_start();
+            let result = {
+                let mut on_event = |ev: StreamEvent<'_>| match ev {
+                    StreamEvent::TextDelta(text) => ui.on_text_delta(text),
+                    StreamEvent::ReasoningDelta(text) => ui.on_reasoning_delta(text),
+                };
+                self.client.stream_response(&request, &mut on_event)
+            };
+            ui.on_step_end();
+            let completion = result?;
+            if completion.incomplete {
+                ui.on_incomplete();
+            }
+
+            self.history.extend(completion.output.iter().cloned());
+            match pricing_for(&self.config.model) {
+                Some(price) => self.stats.cost_brl += completion.usage.cost_brl(&price),
+                None => self.stats.cost_known = false,
+            }
+            self.stats.usage.add(&completion.usage);
+            self.stats.requests += 1;
+            turn_usage.add(&completion.usage);
+            ui.on_usage(&completion.usage, &self.stats);
+
+            let calls = extract_function_calls(&completion.output);
+            if calls.is_empty() {
+                return Ok(TurnResult {
+                    text: completion.text,
+                    usage: turn_usage,
+                    iterations: iteration + 1,
+                });
+            }
+            for call in calls {
+                let outcome = self.run_tool_call(&call, ui);
+                self.history.push(json!({
+                    "type": "function_call_output",
+                    "call_id": call.call_id,
+                    "output": outcome.content,
+                }));
+            }
+        }
+        Err(AgentError::MaxIterations(self.config.max_iterations))
+    }
+
+    fn run_tool_call(&mut self, call: &ToolCall, ui: &mut dyn Ui) -> ToolOutcome {
+        let args_text = call.arguments.trim();
+        let args_source = if args_text.is_empty() {
+            "{}"
+        } else {
+            args_text
+        };
+        let args: Value = match serde_json::from_str::<Value>(args_source) {
+            Ok(v @ Value::Object(_)) => v,
+            Ok(_) => {
+                ui.on_tool_call(&format!("{} (argumentos inválidos)", call.name));
+                let outcome = ToolOutcome::err(format!(
+                    "Os argumentos de {} devem ser um objeto JSON.",
+                    call.name
+                ));
+                ui.on_tool_result(&call.name, &outcome);
+                return outcome;
+            }
+            Err(e) => {
+                ui.on_tool_call(&format!("{} (argumentos inválidos)", call.name));
+                let outcome = ToolOutcome::err(format!(
+                    "Argumentos JSON inválidos para {}: {e}. Recebido: {}",
+                    call.name,
+                    truncate_for_message(args_source, 300)
+                ));
+                ui.on_tool_result(&call.name, &outcome);
+                return outcome;
+            }
+        };
+
+        let description = describe_call(&call.name, &args, &self.config.cwd);
+        ui.on_tool_call(&description);
+
+        // Ferramentas mutantes sempre pedem confirmação; ferramentas de arquivo
+        // também pedem quando o caminho resolvido sai do diretório de trabalho.
+        let outside = outside_cwd_paths(&call.name, &args, &self.config.cwd);
+        let needs_approval = is_mutating_tool(&call.name) || !outside.is_empty();
+        if needs_approval && !self.config.auto_approve {
+            if !ui.can_prompt() {
+                let outcome = if !outside.is_empty() {
+                    ToolOutcome::err(format!(
+                        "Ação bloqueada: {} acessaria um caminho fora do diretório do projeto ({}) e não há \
+                         terminal interativo para pedir confirmação. Use --auto (ou defina NINHO_AUTO_APPROVE=1) \
+                         para permitir, ou restrinja o acesso ao diretório do projeto.",
+                        call.name,
+                        outside.join(", ")
+                    ))
+                } else {
+                    ToolOutcome::err(format!(
+                        "Ação bloqueada: a ferramenta {} precisa de confirmação, mas não há terminal interativo. \
+                         Use --auto (ou defina NINHO_AUTO_APPROVE=1) para liberar write, edit e shell.",
+                        call.name
+                    ))
+                };
+                ui.on_tool_result(&call.name, &outcome);
+                return outcome;
+            }
+            let mut preview = preview_call(&call.name, &args, &self.config.cwd);
+            if !outside.is_empty() && !preview.contains("FORA do diretório do projeto") {
+                preview = format!(
+                    "⚠ ATENÇÃO: caminho FORA do diretório do projeto: {}\n{preview}",
+                    outside.join(", ")
+                );
+            }
+            match ui.approve(&call.name, &description, &preview) {
+                ApprovalDecision::Allow => {}
+                ApprovalDecision::AlwaysAllow => self.config.auto_approve = true,
+                ApprovalDecision::Deny => {
+                    let outcome = ToolOutcome::err(
+                        "Ação negada pelo usuário. A ferramenta não foi executada; proponha outra abordagem ou pergunte o que ele prefere.",
+                    );
+                    ui.on_tool_result(&call.name, &outcome);
+                    return outcome;
+                }
+            }
+        }
+
+        let ctx = ToolContext {
+            cwd: self.config.cwd.clone(),
+            shell_timeout: self.config.shell_timeout,
+        };
+        let outcome = execute_tool(&call.name, &args, &ctx);
+        ui.on_tool_result(&call.name, &outcome);
+        outcome
+    }
+}
+
+fn truncate_for_message(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Modelos da família S5 (com raciocínio e parâmetro `reasoning`).
+pub fn is_s5_model(model: &str) -> bool {
+    model.trim().to_ascii_lowercase().starts_with("s5")
+}
+
+/// Extrai as chamadas de ferramenta (itens `function_call`) dos itens de saída.
+pub fn extract_function_calls(output: &[Value]) -> Vec<ToolCall> {
+    let mut calls = Vec::new();
+    for item in output {
+        if item.get("type").and_then(Value::as_str) != Some("function_call") {
+            continue;
+        }
+        let call_id = item
+            .get("call_id")
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let arguments = item
+            .get("arguments")
+            .and_then(Value::as_str)
+            .unwrap_or("{}")
+            .to_string();
+        if !name.is_empty() {
+            calls.push(ToolCall {
+                call_id,
+                name,
+                arguments,
+            });
+        }
+    }
+    calls
+}
+
+/// Cliente simulado para testes: devolve respostas roteirizadas e registra as requisições.
+pub struct ScriptedClient {
+    responses: std::sync::Mutex<VecDeque<Result<Completion, ClientError>>>,
+    requests: std::sync::Mutex<Vec<ResponsesRequest>>,
+}
+
+impl ScriptedClient {
+    pub fn new(responses: Vec<Result<Completion, ClientError>>) -> Self {
+        Self {
+            responses: std::sync::Mutex::new(responses.into()),
+            requests: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn requests(&self) -> Vec<ResponsesRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl LlmClient for ScriptedClient {
+    fn stream_response(
+        &self,
+        request: &ResponsesRequest,
+        on_event: &mut dyn FnMut(StreamEvent<'_>),
+    ) -> Result<Completion, ClientError> {
+        self.requests.lock().unwrap().push(request.clone());
+        let next = self.responses.lock().unwrap().pop_front();
+        match next {
+            Some(Ok(completion)) => {
+                if !completion.text.is_empty() {
+                    on_event(StreamEvent::TextDelta(&completion.text));
+                }
+                Ok(completion)
+            }
+            Some(Err(err)) => Err(err),
+            None => Err(ClientError::Protocol(
+                "ScriptedClient sem respostas restantes".to_string(),
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::ToolOutcome;
+
+    fn message_completion(text: &str, input: u64, output: u64) -> Completion {
+        Completion {
+            output: vec![json!({
+                "type": "message",
+                "id": "msg_1",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": text}]
+            })],
+            text: text.to_string(),
+            usage: TokenUsage {
+                input_tokens: input,
+                cached_tokens: 0,
+                output_tokens: output,
+                reasoning_tokens: 0,
+            },
+            incomplete: false,
+            response_id: Some("resp".to_string()),
+        }
+    }
+
+    fn call_completion(calls: Vec<(&str, &str, &str)>, with_reasoning: bool) -> Completion {
+        let mut output = Vec::new();
+        if with_reasoning {
+            output.push(json!({
+                "type": "reasoning",
+                "id": "rs_1",
+                "content": [],
+                "encrypted_content": "criptografado",
+                "summary": []
+            }));
+        }
+        for (call_id, name, arguments) in calls {
+            output.push(json!({
+                "type": "function_call",
+                "id": format!("fc_{call_id}"),
+                "call_id": call_id,
+                "name": name,
+                "arguments": arguments,
+                "status": "completed"
+            }));
+        }
+        Completion {
+            output,
+            text: String::new(),
+            usage: TokenUsage {
+                input_tokens: 100,
+                cached_tokens: 0,
+                output_tokens: 50,
+                reasoning_tokens: 40,
+            },
+            incomplete: false,
+            response_id: Some("resp_call".to_string()),
+        }
+    }
+
+    fn agent_config(cwd: &std::path::Path) -> AgentConfig {
+        AgentConfig {
+            model: "S5".to_string(),
+            reasoning_effort: None,
+            max_output_tokens: None,
+            show_reasoning: false,
+            auto_approve: false,
+            cwd: cwd.to_path_buf(),
+            shell_timeout: Duration::from_secs(30),
+            instructions: build_instructions(cwd, &[]),
+            max_iterations: 10,
+        }
+    }
+
+    #[derive(Default)]
+    struct TestUi {
+        can_prompt: bool,
+        text: String,
+        reasoning: String,
+        tool_calls: Vec<String>,
+        tool_results: Vec<(String, bool, String)>,
+        approvals: VecDeque<ApprovalDecision>,
+        approval_requests: Vec<(String, String, String)>,
+        usage_events: Vec<(TokenUsage, f64, bool)>,
+        request_starts: usize,
+        step_ends: usize,
+        incomplete: usize,
+    }
+
+    impl TestUi {
+        fn new(can_prompt: bool) -> Self {
+            Self {
+                can_prompt,
+                ..Default::default()
+            }
+        }
+    }
+
+    impl Ui for TestUi {
+        fn can_prompt(&self) -> bool {
+            self.can_prompt
+        }
+        fn on_request_start(&mut self) {
+            self.request_starts += 1;
+        }
+        fn on_text_delta(&mut self, text: &str) {
+            self.text.push_str(text);
+        }
+        fn on_reasoning_delta(&mut self, text: &str) {
+            self.reasoning.push_str(text);
+        }
+        fn on_step_end(&mut self) {
+            self.step_ends += 1;
+        }
+        fn on_tool_call(&mut self, description: &str) {
+            self.tool_calls.push(description.to_string());
+        }
+        fn on_tool_result(&mut self, name: &str, outcome: &ToolOutcome) {
+            self.tool_results
+                .push((name.to_string(), outcome.success, outcome.content.clone()));
+        }
+        fn approve(&mut self, name: &str, description: &str, preview: &str) -> ApprovalDecision {
+            self.approval_requests.push((
+                name.to_string(),
+                description.to_string(),
+                preview.to_string(),
+            ));
+            self.approvals.pop_front().unwrap_or(ApprovalDecision::Deny)
+        }
+        fn on_usage(&mut self, usage: &TokenUsage, session: &SessionStats) {
+            self.usage_events
+                .push((*usage, session.cost_brl, session.cost_known));
+        }
+        fn on_incomplete(&mut self) {
+            self.incomplete += 1;
+        }
+    }
+
+    #[test]
+    fn turno_simples_de_texto_atualiza_historico_e_estatisticas() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = std::sync::Arc::new(ScriptedClient::new(vec![Ok(message_completion(
+            "Olá!", 1_000_000, 1_000_000,
+        ))]));
+        struct Shared(std::sync::Arc<ScriptedClient>);
+        impl LlmClient for Shared {
+            fn stream_response(
+                &self,
+                r: &ResponsesRequest,
+                ev: &mut dyn FnMut(StreamEvent<'_>),
+            ) -> Result<Completion, ClientError> {
+                self.0.stream_response(r, ev)
+            }
+        }
+        let mut agent = Agent::new(Box::new(Shared(client.clone())), agent_config(dir.path()));
+        let mut ui = TestUi::new(true);
+        let result = agent.run_turn("Diga oi", &mut ui).unwrap();
+        assert_eq!(result.text, "Olá!");
+        assert_eq!(result.iterations, 1);
+        assert_eq!(ui.text, "Olá!");
+        assert_eq!(ui.request_starts, 1);
+        assert_eq!(ui.step_ends, 1);
+
+        let requests = client.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].model, "S5");
+        assert!(requests[0].stream);
+        assert!(!requests[0].store);
+        assert_eq!(requests[0].include, vec!["reasoning.encrypted_content"]);
+        assert_eq!(requests[0].tools.len(), 6);
+        assert_eq!(requests[0].reasoning, None); // padrão do servidor: xhigh
+        assert_eq!(requests[0].input.len(), 1);
+        assert_eq!(requests[0].input[0]["role"], "user");
+        assert_eq!(requests[0].input[0]["content"], "Diga oi");
+
+        assert_eq!(agent.history().len(), 2);
+        assert_eq!(agent.history()[1]["type"], "message");
+
+        // S5: R$ 0,50/1M entrada + R$ 2,50/1M saída
+        let stats = agent.stats();
+        assert_eq!(stats.requests, 1);
+        assert_eq!(stats.usage.input_tokens, 1_000_000);
+        assert!((stats.cost_brl - 3.0).abs() < 1e-9);
+        assert!(stats.cost_known);
+        assert_eq!(ui.usage_events.len(), 1);
+    }
+
+    #[test]
+    fn loop_executa_read_e_devolve_reasoning_e_resultado_ao_modelo() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("nota.txt"), "olá mundo\n").unwrap();
+        let client = ScriptedClient::new(vec![
+            Ok(call_completion(
+                vec![("call_1", "read", r#"{"path":"nota.txt"}"#)],
+                true,
+            )),
+            Ok(message_completion("O arquivo diz olá mundo.", 200, 20)),
+        ]);
+        let mut agent = Agent::new(Box::new(client), agent_config(dir.path()));
+        let mut ui = TestUi::new(true);
+        let result = agent.run_turn("Leia nota.txt", &mut ui).unwrap();
+
+        assert_eq!(result.text, "O arquivo diz olá mundo.");
+        assert_eq!(result.iterations, 2);
+        assert_eq!(ui.tool_calls, vec!["read nota.txt"]);
+        assert!(ui.approval_requests.is_empty(), "read não pede confirmação");
+        assert_eq!(ui.tool_results[0].0, "read");
+        assert!(ui.tool_results[0].1);
+        assert!(ui.tool_results[0].2.contains("olá mundo"));
+
+        // histórico: user, reasoning, function_call, function_call_output, message
+        let history = agent.history().to_vec();
+        assert_eq!(history.len(), 5);
+        assert_eq!(history[1]["type"], "reasoning");
+        assert_eq!(history[1]["encrypted_content"], "criptografado");
+        assert_eq!(history[2]["type"], "function_call");
+        assert_eq!(history[3]["type"], "function_call_output");
+        assert_eq!(history[3]["call_id"], "call_1");
+        assert!(history[3]["output"].as_str().unwrap().contains("olá mundo"));
+        assert_eq!(history[4]["type"], "message");
+
+        // segunda requisição leva o histórico completo, incluindo o item reasoning
+        let requests = {
+            // o agente consumiu o client, então reconstruímos a checagem via histórico
+            history
+        };
+        assert!(requests.iter().any(|i| i["type"] == "reasoning"));
+        assert_eq!(agent.stats().requests, 2);
+        assert_eq!(agent.stats().usage.input_tokens, 300);
+    }
+
+    #[test]
+    fn segunda_requisicao_inclui_reasoning_e_saida_da_ferramenta() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "conteúdo\n").unwrap();
+        let responses = vec![
+            Ok(call_completion(
+                vec![("call_1", "read", r#"{"path":"a.txt"}"#)],
+                true,
+            )),
+            Ok(message_completion("pronto", 200, 20)),
+        ];
+        let client = std::sync::Arc::new(ScriptedClient::new(responses));
+        struct Shared(std::sync::Arc<ScriptedClient>);
+        impl LlmClient for Shared {
+            fn stream_response(
+                &self,
+                r: &ResponsesRequest,
+                ev: &mut dyn FnMut(StreamEvent<'_>),
+            ) -> Result<Completion, ClientError> {
+                self.0.stream_response(r, ev)
+            }
+        }
+        let mut agent = Agent::new(Box::new(Shared(client.clone())), agent_config(dir.path()));
+        let mut ui = TestUi::new(true);
+        agent.run_turn("leia", &mut ui).unwrap();
+        let requests = client.requests();
+        assert_eq!(requests.len(), 2);
+        let second_input = &requests[1].input;
+        let kinds: Vec<&str> = second_input
+            .iter()
+            .map(|i| i["type"].as_str().unwrap_or("user_message"))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "user_message",
+                "reasoning",
+                "function_call",
+                "function_call_output"
+            ]
+        );
+        assert_eq!(second_input[3]["call_id"], "call_1");
+        assert!(
+            second_input[3]["output"]
+                .as_str()
+                .unwrap()
+                .contains("conteúdo")
+        );
+    }
+
+    #[test]
+    fn write_pede_confirmacao_e_cria_arquivo_quando_permitido() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = ScriptedClient::new(vec![
+            Ok(call_completion(
+                vec![(
+                    "call_w",
+                    "write",
+                    r#"{"path":"novo.txt","content":"abc\n"}"#,
+                )],
+                false,
+            )),
+            Ok(message_completion("Criei novo.txt.", 150, 10)),
+        ]);
+        let mut agent = Agent::new(Box::new(client), agent_config(dir.path()));
+        let mut ui = TestUi::new(true);
+        ui.approvals.push_back(ApprovalDecision::Allow);
+        let result = agent.run_turn("Crie novo.txt", &mut ui).unwrap();
+        assert_eq!(result.text, "Criei novo.txt.");
+        assert_eq!(ui.approval_requests.len(), 1);
+        assert_eq!(ui.approval_requests[0].0, "write");
+        assert_eq!(ui.approval_requests[0].1, "write novo.txt");
+        assert!(ui.approval_requests[0].2.contains("+ abc"));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("novo.txt")).unwrap(),
+            "abc\n"
+        );
+        assert!(ui.tool_results[0].1);
+    }
+
+    #[test]
+    fn negacao_nao_executa_e_devolve_erro_ao_modelo() {
+        let dir = tempfile::tempdir().unwrap();
+        let responses = vec![
+            Ok(call_completion(
+                vec![(
+                    "call_w",
+                    "write",
+                    r#"{"path":"bloqueado.txt","content":"x"}"#,
+                )],
+                false,
+            )),
+            Ok(message_completion("Tudo bem, não criei.", 150, 10)),
+        ];
+        let client = std::sync::Arc::new(ScriptedClient::new(responses));
+        struct Shared(std::sync::Arc<ScriptedClient>);
+        impl LlmClient for Shared {
+            fn stream_response(
+                &self,
+                r: &ResponsesRequest,
+                ev: &mut dyn FnMut(StreamEvent<'_>),
+            ) -> Result<Completion, ClientError> {
+                self.0.stream_response(r, ev)
+            }
+        }
+        let mut agent = Agent::new(Box::new(Shared(client.clone())), agent_config(dir.path()));
+        let mut ui = TestUi::new(true);
+        ui.approvals.push_back(ApprovalDecision::Deny);
+        let result = agent.run_turn("Crie bloqueado.txt", &mut ui).unwrap();
+        assert_eq!(result.text, "Tudo bem, não criei.");
+        assert!(!dir.path().join("bloqueado.txt").exists());
+        assert!(!ui.tool_results[0].1);
+        assert!(ui.tool_results[0].2.contains("negada"));
+        let requests = client.requests();
+        let output = requests[1]
+            .input
+            .iter()
+            .find(|i| i["type"] == "function_call_output")
+            .unwrap();
+        assert!(output["output"].as_str().unwrap().contains("negada"));
+    }
+
+    #[test]
+    fn sempre_permitir_libera_as_demais_acoes_da_sessao() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = ScriptedClient::new(vec![
+            Ok(call_completion(
+                vec![("c1", "write", r#"{"path":"a.txt","content":"1"}"#)],
+                false,
+            )),
+            Ok(call_completion(
+                vec![("c2", "write", r#"{"path":"b.txt","content":"2"}"#)],
+                false,
+            )),
+            Ok(message_completion("feito", 300, 30)),
+        ]);
+        let mut agent = Agent::new(Box::new(client), agent_config(dir.path()));
+        let mut ui = TestUi::new(true);
+        ui.approvals.push_back(ApprovalDecision::AlwaysAllow);
+        agent.run_turn("crie dois", &mut ui).unwrap();
+        assert_eq!(ui.approval_requests.len(), 1);
+        assert!(agent.auto_approve());
+        assert!(dir.path().join("a.txt").exists());
+        assert!(dir.path().join("b.txt").exists());
+    }
+
+    #[test]
+    fn modo_auto_nao_pede_confirmacao() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = ScriptedClient::new(vec![
+            Ok(call_completion(
+                vec![("c1", "shell", r#"{"command":"echo auto-ok"}"#)],
+                false,
+            )),
+            Ok(message_completion("rodou", 100, 10)),
+        ]);
+        let mut cfg = agent_config(dir.path());
+        cfg.auto_approve = true;
+        let mut agent = Agent::new(Box::new(client), cfg);
+        let mut ui = TestUi::new(false);
+        agent.run_turn("rode", &mut ui).unwrap();
+        assert!(ui.approval_requests.is_empty());
+        assert!(ui.tool_results[0].1);
+        assert!(ui.tool_results[0].2.contains("auto-ok"));
+    }
+
+    #[test]
+    fn sem_terminal_interativo_bloqueia_mutantes_mas_deixa_ler() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "oi\n").unwrap();
+        let client = ScriptedClient::new(vec![
+            Ok(call_completion(
+                vec![
+                    ("c1", "write", r#"{"path":"x.txt","content":"x"}"#),
+                    ("c2", "read", r#"{"path":"a.txt"}"#),
+                ],
+                false,
+            )),
+            Ok(message_completion("ok", 100, 10)),
+        ]);
+        let mut agent = Agent::new(Box::new(client), agent_config(dir.path()));
+        let mut ui = TestUi::new(false);
+        agent.run_turn("faça", &mut ui).unwrap();
+        assert!(ui.approval_requests.is_empty());
+        assert!(!dir.path().join("x.txt").exists());
+        assert!(!ui.tool_results[0].1);
+        assert!(ui.tool_results[0].2.contains("--auto"));
+        assert!(ui.tool_results[1].1);
+    }
+
+    #[test]
+    fn show_reasoning_e_effort_montam_parametro_reasoning() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |model: &str, effort: Option<ReasoningEffort>, show: bool| {
+            let mut cfg = agent_config(dir.path());
+            cfg.model = model.to_string();
+            cfg.reasoning_effort = effort;
+            cfg.show_reasoning = show;
+            let agent = Agent::new(Box::new(ScriptedClient::new(vec![])), cfg);
+            (agent.build_request().reasoning, agent.effective_effort())
+        };
+        // S5 sem opções: omite reasoning (servidor usa xhigh)
+        let (r, eff) = make("S5", None, false);
+        assert_eq!(r, None);
+        assert_eq!(eff, Some(ReasoningEffort::Xhigh));
+        // S5 com show_reasoning: pede resumo e effort explícito xhigh
+        let (r, _) = make("S5", None, true);
+        assert_eq!(
+            r,
+            Some(ReasoningOptions {
+                effort: "xhigh".to_string(),
+                summary: Some("auto".to_string())
+            })
+        );
+        // S5 com effort e show_reasoning
+        let (r, _) = make("S5", Some(ReasoningEffort::Low), true);
+        assert_eq!(
+            r,
+            Some(ReasoningOptions {
+                effort: "low".to_string(),
+                summary: Some("auto".to_string())
+            })
+        );
+        // S5-nano com effort explícito
+        let (r, eff) = make("S5-nano", Some(ReasoningEffort::Medium), false);
+        assert_eq!(
+            r,
+            Some(ReasoningOptions {
+                effort: "medium".to_string(),
+                summary: None
+            })
+        );
+        assert_eq!(eff, Some(ReasoningEffort::Medium));
+        // sabia-4 não recebe reasoning
+        let (r, eff) = make("sabia-4", Some(ReasoningEffort::High), true);
+        assert_eq!(r, None);
+        assert_eq!(eff, None);
+    }
+
+    #[test]
+    fn erro_do_cliente_interrompe_o_turno() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = ScriptedClient::new(vec![Err(ClientError::Unauthorized {
+            message: "bad key".to_string(),
+        })]);
+        let mut agent = Agent::new(Box::new(client), agent_config(dir.path()));
+        let mut ui = TestUi::new(true);
+        let err = agent.run_turn("oi", &mut ui).unwrap_err();
+        assert!(matches!(
+            err,
+            AgentError::Client(ClientError::Unauthorized { .. })
+        ));
+        assert!(err.to_string().contains("401"));
+        assert_eq!(agent.stats().requests, 0);
+    }
+
+    #[test]
+    fn limite_de_iteracoes_evita_laco_infinito() {
+        let dir = tempfile::tempdir().unwrap();
+        let loop_call = || {
+            Ok(call_completion(
+                vec![("c", "list", r#"{"path":"."}"#)],
+                false,
+            ))
+        };
+        let client = ScriptedClient::new(vec![loop_call(), loop_call(), loop_call()]);
+        let mut cfg = agent_config(dir.path());
+        cfg.max_iterations = 2;
+        let mut agent = Agent::new(Box::new(client), cfg);
+        let mut ui = TestUi::new(true);
+        let err = agent.run_turn("liste para sempre", &mut ui).unwrap_err();
+        assert!(matches!(err, AgentError::MaxIterations(2)));
+        assert_eq!(ui.tool_calls.len(), 2);
+    }
+
+    #[test]
+    fn argumentos_json_invalidos_viram_resultado_de_erro() {
+        let dir = tempfile::tempdir().unwrap();
+        let responses = vec![
+            Ok(call_completion(
+                vec![("c1", "read", "{isso não é json")],
+                false,
+            )),
+            Ok(message_completion("desculpe", 100, 10)),
+        ];
+        let client = std::sync::Arc::new(ScriptedClient::new(responses));
+        struct Shared(std::sync::Arc<ScriptedClient>);
+        impl LlmClient for Shared {
+            fn stream_response(
+                &self,
+                r: &ResponsesRequest,
+                ev: &mut dyn FnMut(StreamEvent<'_>),
+            ) -> Result<Completion, ClientError> {
+                self.0.stream_response(r, ev)
+            }
+        }
+        let mut agent = Agent::new(Box::new(Shared(client.clone())), agent_config(dir.path()));
+        let mut ui = TestUi::new(true);
+        let result = agent.run_turn("leia", &mut ui).unwrap();
+        assert_eq!(result.text, "desculpe");
+        assert!(!ui.tool_results[0].1);
+        assert!(ui.tool_results[0].2.contains("JSON inválidos"));
+        let requests = client.requests();
+        let output = requests[1]
+            .input
+            .iter()
+            .find(|i| i["type"] == "function_call_output")
+            .unwrap();
+        assert!(
+            output["output"]
+                .as_str()
+                .unwrap()
+                .contains("JSON inválidos")
+        );
+    }
+
+    #[test]
+    fn varias_chamadas_na_mesma_resposta_geram_saidas_na_ordem() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "A\n").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "B\n").unwrap();
+        let responses = vec![
+            Ok(call_completion(
+                vec![
+                    ("c1", "read", r#"{"path":"a.txt"}"#),
+                    ("c2", "read", r#"{"path":"b.txt"}"#),
+                ],
+                false,
+            )),
+            Ok(message_completion("li os dois", 100, 10)),
+        ];
+        let client = std::sync::Arc::new(ScriptedClient::new(responses));
+        struct Shared(std::sync::Arc<ScriptedClient>);
+        impl LlmClient for Shared {
+            fn stream_response(
+                &self,
+                r: &ResponsesRequest,
+                ev: &mut dyn FnMut(StreamEvent<'_>),
+            ) -> Result<Completion, ClientError> {
+                self.0.stream_response(r, ev)
+            }
+        }
+        let mut agent = Agent::new(Box::new(Shared(client.clone())), agent_config(dir.path()));
+        let mut ui = TestUi::new(true);
+        agent.run_turn("leia os dois", &mut ui).unwrap();
+        let requests = client.requests();
+        let outputs: Vec<&Value> = requests[1]
+            .input
+            .iter()
+            .filter(|i| i["type"] == "function_call_output")
+            .collect();
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(outputs[0]["call_id"], "c1");
+        assert!(outputs[0]["output"].as_str().unwrap().contains("1| A"));
+        assert_eq!(outputs[1]["call_id"], "c2");
+        assert!(outputs[1]["output"].as_str().unwrap().contains("1| B"));
+    }
+
+    #[test]
+    fn from_config_le_agents_md_e_inclui_nas_instrucoes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("AGENTS.md"), "Sempre rode cargo test.").unwrap();
+        let cfg = crate::config::resolve(Default::default(), &|_| None).unwrap();
+        let agent_cfg = AgentConfig::from_config(&cfg, dir.path().to_path_buf());
+        assert!(agent_cfg.instructions.contains("Sempre rode cargo test."));
+        assert_eq!(agent_cfg.model, "S5");
+    }
+
+    #[test]
+    fn set_model_reset_e_custo_parcial() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = ScriptedClient::new(vec![Ok(message_completion("ok", 1000, 100))]);
+        let mut cfg = agent_config(dir.path());
+        cfg.model = "modelo-sem-preco".to_string();
+        let mut agent = Agent::new(Box::new(client), cfg);
+        let mut ui = TestUi::new(true);
+        agent.run_turn("oi", &mut ui).unwrap();
+        assert!(!agent.stats().cost_known);
+        assert_eq!(agent.stats().cost_brl, 0.0);
+
+        agent.set_model("S5-nano");
+        agent.set_reasoning_effort(Some(ReasoningEffort::Low));
+        let req = agent.build_request();
+        assert_eq!(req.model, "S5-nano");
+        assert_eq!(req.reasoning.unwrap().effort, "low");
+
+        agent.reset();
+        assert!(agent.history().is_empty());
+        assert_eq!(agent.stats().requests, 0);
+        assert!(agent.stats().cost_known);
+    }
+
+    #[test]
+    fn resposta_incompleta_avisa_a_ui() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut completion = message_completion("texto cortado", 10, 10);
+        completion.incomplete = true;
+        let client = ScriptedClient::new(vec![Ok(completion)]);
+        let mut agent = Agent::new(Box::new(client), agent_config(dir.path()));
+        let mut ui = TestUi::new(true);
+        let result = agent.run_turn("oi", &mut ui).unwrap();
+        assert_eq!(ui.incomplete, 1);
+        assert_eq!(result.text, "texto cortado");
+    }
+
+    /// Cria `raiz/proj` (cwd do agente) e `raiz/fora.txt` (fora do projeto).
+    fn fora_do_projeto() -> (tempfile::TempDir, PathBuf, String) {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("proj");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(root.path().join("fora.txt"), "segredo fora do projeto\n").unwrap();
+        (root, cwd, "segredo fora do projeto".to_string())
+    }
+
+    fn run_read_outside(
+        cwd: &std::path::Path,
+        path_arg: &str,
+        can_prompt: bool,
+        auto_approve: bool,
+        approvals: Vec<ApprovalDecision>,
+    ) -> (TestUi, Vec<(String, bool, String)>, std::path::PathBuf) {
+        let args = json!({"path": path_arg}).to_string();
+        let client = ScriptedClient::new(vec![
+            Ok(call_completion(vec![("c1", "read", &args)], false)),
+            Ok(message_completion("fim", 100, 10)),
+        ]);
+        let mut cfg = agent_config(cwd);
+        cfg.auto_approve = auto_approve;
+        let mut agent = Agent::new(Box::new(client), cfg);
+        let mut ui = TestUi::new(can_prompt);
+        for decision in approvals {
+            ui.approvals.push_back(decision);
+        }
+        agent.run_turn("leia", &mut ui).unwrap();
+        let results = ui.tool_results.clone();
+        (ui, results, cwd.to_path_buf())
+    }
+
+    #[test]
+    fn leitura_fora_do_cwd_pede_confirmacao_com_aviso_explicito() {
+        let (root, cwd, segredo) = fora_do_projeto();
+        let _ = root;
+        // ".." relativo
+        let (ui, results, _) = run_read_outside(
+            &cwd,
+            "../fora.txt",
+            true,
+            false,
+            vec![ApprovalDecision::Allow],
+        );
+        assert_eq!(ui.approval_requests.len(), 1, "{:?}", ui.approval_requests);
+        assert_eq!(ui.approval_requests[0].0, "read");
+        assert!(ui.approval_requests[0].1.contains("fora.txt"));
+        assert!(
+            ui.approval_requests[0].2.contains("../fora.txt"),
+            "prévia deve mostrar o caminho pedido: {}",
+            ui.approval_requests[0].2
+        );
+        assert!(
+            ui.approval_requests[0]
+                .2
+                .contains("FORA do diretório do projeto"),
+            "prévia deve avisar: {}",
+            ui.approval_requests[0].2
+        );
+        assert!(
+            results[0].1,
+            "após permitir, a leitura ocorre: {}",
+            results[0].2
+        );
+        assert!(results[0].2.contains(&segredo));
+
+        // caminho absoluto
+        let abs = root.path().join("fora.txt").display().to_string();
+        let (ui, results, _) =
+            run_read_outside(&cwd, &abs, true, false, vec![ApprovalDecision::Deny]);
+        assert_eq!(ui.approval_requests.len(), 1);
+        assert!(
+            ui.approval_requests[0]
+                .2
+                .contains("FORA do diretório do projeto"),
+            "{}",
+            ui.approval_requests[0].2
+        );
+        assert!(!results[0].1);
+        assert!(results[0].2.contains("negada"), "{}", results[0].2);
+        assert!(!results[0].2.contains(&segredo));
+    }
+
+    #[test]
+    fn link_para_fora_do_cwd_tambem_pede_confirmacao() {
+        let (root, cwd, segredo) = fora_do_projeto();
+        let fora_dir = root.path().join("fora_dir");
+        std::fs::create_dir_all(&fora_dir).unwrap();
+        std::fs::write(fora_dir.join("alvo.txt"), "conteúdo do alvo\n").unwrap();
+        let link = cwd.join("atalho");
+        #[cfg(windows)]
+        let created = {
+            use std::os::windows::process::CommandExt;
+            std::process::Command::new("cmd")
+                .arg("/C")
+                .raw_arg(format!(
+                    "mklink /J \"{}\" \"{}\"",
+                    link.display(),
+                    fora_dir.display()
+                ))
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&fora_dir, &link).is_ok();
+        assert!(created, "não foi possível criar o link de teste");
+        let _ = segredo;
+
+        let (ui, results, _) = run_read_outside(
+            &cwd,
+            "atalho/alvo.txt",
+            true,
+            false,
+            vec![ApprovalDecision::Allow],
+        );
+        assert_eq!(ui.approval_requests.len(), 1);
+        assert!(
+            ui.approval_requests[0]
+                .2
+                .contains("FORA do diretório do projeto"),
+            "{}",
+            ui.approval_requests[0].2
+        );
+        assert!(results[0].1, "{}", results[0].2);
+        assert!(results[0].2.contains("conteúdo do alvo"));
+    }
+
+    #[test]
+    fn fora_do_cwd_sem_terminal_e_sem_auto_e_bloqueado() {
+        let (root, cwd, segredo) = fora_do_projeto();
+        let abs = root.path().join("fora.txt").display().to_string();
+        for path_arg in ["../fora.txt", abs.as_str(), ".."] {
+            let (ui, results, _) = run_read_outside(&cwd, path_arg, false, false, vec![]);
+            assert!(
+                ui.approval_requests.is_empty(),
+                "sem terminal não deve perguntar"
+            );
+            assert!(!results[0].1, "{path_arg}: {:?}", results[0]);
+            assert!(
+                results[0].2.contains("fora do diretório do projeto"),
+                "{path_arg}: {}",
+                results[0].2
+            );
+            assert!(
+                results[0].2.contains("--auto"),
+                "{path_arg}: {}",
+                results[0].2
+            );
+            assert!(!results[0].2.contains(&segredo), "não pode vazar conteúdo");
+        }
+    }
+
+    #[test]
+    fn fora_do_cwd_com_auto_e_permitido() {
+        let (_root, cwd, segredo) = fora_do_projeto();
+        let (ui, results, _) = run_read_outside(&cwd, "../fora.txt", false, true, vec![]);
+        assert!(ui.approval_requests.is_empty());
+        assert!(results[0].1, "{}", results[0].2);
+        assert!(results[0].2.contains(&segredo));
+    }
+
+    #[test]
+    fn grep_e_list_fora_do_cwd_seguem_a_mesma_regra() {
+        let (root, cwd, _) = fora_do_projeto();
+        let outside_dir = root.path().display().to_string();
+        for (name, args) in [
+            (
+                "grep",
+                json!({"pattern": "segredo", "path": ".."}).to_string(),
+            ),
+            ("list", json!({"path": outside_dir}).to_string()),
+        ] {
+            let client = ScriptedClient::new(vec![
+                Ok(call_completion(vec![("c1", name, &args)], false)),
+                Ok(message_completion("ok", 100, 10)),
+            ]);
+            let mut agent = Agent::new(Box::new(client), agent_config(&cwd));
+            let mut ui = TestUi::new(false);
+            agent.run_turn("faça", &mut ui).unwrap();
+            assert_eq!(ui.tool_results.len(), 1);
+            assert!(!ui.tool_results[0].1, "{name}: {:?}", ui.tool_results[0]);
+            assert!(
+                ui.tool_results[0]
+                    .2
+                    .contains("fora do diretório do projeto"),
+                "{name}: {}",
+                ui.tool_results[0].2
+            );
+
+            // Com terminal, pergunta antes de executar.
+            let client = ScriptedClient::new(vec![
+                Ok(call_completion(vec![("c1", name, &args)], false)),
+                Ok(message_completion("ok", 100, 10)),
+            ]);
+            let mut agent = Agent::new(Box::new(client), agent_config(&cwd));
+            let mut ui = TestUi::new(true);
+            ui.approvals.push_back(ApprovalDecision::Deny);
+            agent.run_turn("faça", &mut ui).unwrap();
+            assert_eq!(ui.approval_requests.len(), 1, "{name}");
+            assert_eq!(ui.approval_requests[0].0, name);
+            assert!(
+                ui.approval_requests[0]
+                    .2
+                    .contains("FORA do diretório do projeto"),
+                "{name}: {}",
+                ui.approval_requests[0].2
+            );
+            assert!(!ui.tool_results[0].1, "{name}");
+            assert!(ui.tool_results[0].2.contains("negada"), "{name}");
+        }
+    }
+}
