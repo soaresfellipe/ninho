@@ -69,15 +69,6 @@ struct Cli {
     /// Arquivo local de diagnóstico JSONL (alternativa: NINHO_LOG)
     #[arg(long, global = true, value_name = "ARQUIVO")]
     log: Option<PathBuf>,
-
-    #[command(subcommand)]
-    comando: Option<Comando>,
-}
-
-#[derive(Subcommand, Debug)]
-enum Comando {
-    /// Gera um rascunho de issue para revisão, sem enviar nada
-    RelatarErro,
 }
 
 #[derive(Subcommand, Debug)]
@@ -88,6 +79,8 @@ enum Command {
         #[arg(long = "limpar", required = true)]
         clean: bool,
     },
+    /// Gera um rascunho de issue para revisão, sem enviar nada
+    RelatarErro,
 }
 
 fn main() -> ExitCode {
@@ -97,7 +90,7 @@ fn main() -> ExitCode {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
     });
-    if matches!(cli.comando, Some(Comando::RelatarErro)) {
+    if matches!(cli.command, Some(Command::RelatarErro)) {
         return match diagnostico::rascunho(log_path.as_deref()) {
             Ok(texto) => {
                 print!("{texto}");
