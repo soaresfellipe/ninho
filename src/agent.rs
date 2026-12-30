@@ -315,18 +315,32 @@ impl Agent {
                 });
             }
             for call in calls {
-                let outcome = self.run_tool_call(&call, ui);
+                let Some(outcome) = self.run_tool_call(&call, ui, &cancel) else {
+                    break;
+                };
                 self.history.push(json!({
                     "type": "function_call_output",
                     "call_id": call.call_id,
                     "output": outcome.content,
                 }));
             }
+            if cancel.is_cancelled() {
+                self.history.truncate(history_start);
+                return Err(AgentError::Cancelled);
+            }
         }
         Err(AgentError::MaxIterations(self.config.max_iterations))
     }
 
-    fn run_tool_call(&mut self, call: &ToolCall, ui: &mut dyn Ui) -> ToolOutcome {
+    fn run_tool_call(
+        &mut self,
+        call: &ToolCall,
+        ui: &mut dyn Ui,
+        cancel: &CancelToken,
+    ) -> Option<ToolOutcome> {
+        if cancel.is_cancelled() {
+            return None;
+        }
         let args_text = call.arguments.trim();
         let args_source = if args_text.is_empty() {
             "{}"
@@ -348,7 +362,7 @@ impl Agent {
                     call.name
                 ));
                 ui.on_tool_result_info(&info, &outcome);
-                return outcome;
+                return Some(outcome);
             }
             Err(e) => {
                 let info = ToolCallInfo {
@@ -364,7 +378,7 @@ impl Agent {
                     truncate_for_message(args_source, 300)
                 ));
                 ui.on_tool_result_info(&info, &outcome);
-                return outcome;
+                return Some(outcome);
             }
         };
 
@@ -394,7 +408,7 @@ impl Agent {
                     ))
                 };
                 ui.on_tool_result_info(&info, &outcome);
-                return outcome;
+                return Some(outcome);
             }
             let mut preview = preview_call(&call.name, &args, &self.config.cwd);
             if !outside.is_empty() && !preview.contains("FORA do diretório do projeto") {
@@ -403,7 +417,14 @@ impl Agent {
                     outside.join(", ")
                 );
             }
-            match ui.approve(&call.name, &description, &preview) {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            let decision = ui.approve(&call.name, &description, &preview);
+            if cancel.is_cancelled() {
+                return None;
+            }
+            match decision {
                 ApprovalDecision::Allow => {}
                 ApprovalDecision::AlwaysAllow => self.config.auto_approve = true,
                 ApprovalDecision::Deny => {
@@ -411,7 +432,7 @@ impl Agent {
                         "Ação negada pelo usuário. A ferramenta não foi executada; proponha outra abordagem ou pergunte o que ele prefere.",
                     );
                     ui.on_tool_result_info(&info, &outcome);
-                    return outcome;
+                    return Some(outcome);
                 }
             }
         }
@@ -420,9 +441,12 @@ impl Agent {
             cwd: self.config.cwd.clone(),
             shell_timeout: self.config.shell_timeout,
         };
+        if cancel.is_cancelled() {
+            return None;
+        }
         let outcome = execute_tool(&call.name, &args, &ctx);
         ui.on_tool_result_info(&info, &outcome);
-        outcome
+        Some(outcome)
     }
 }
 
