@@ -441,7 +441,8 @@ fn tool_write(args: &Value, ctx: &ToolContext) -> ToolOutcome {
             if meta.len() > MAX_WRITE_FILE_BYTES {
                 return ToolOutcome::err(format!(
                     "{shown} já existe e é grande demais para write ({} bytes; limite de {MAX_WRITE_FILE_BYTES} bytes). \
-                     Sobrescrevê-lo por write destruiria o conteúdo; use edit.",
+                     Arquivos acima desse limite não podem ser sobrescritos nem editados pelo ninho; \
+                     reduza ou trunque o arquivo fora dele (ou use shell conscientemente).",
                     meta.len()
                 ));
             }
@@ -560,6 +561,13 @@ fn tool_edit(args: &Value, ctx: &ToolContext) -> ToolOutcome {
     } else {
         updated
     };
+    if updated.len() as u64 > MAX_EDIT_FILE_BYTES {
+        return ToolOutcome::err(format!(
+            "A edição deixaria {shown} com {} bytes, acima do limite de {MAX_EDIT_FILE_BYTES} bytes; \
+             o arquivo não foi alterado.",
+            updated.len()
+        ));
+    }
     if let Err(e) = fs::write(&path, updated.as_bytes()) {
         return ToolOutcome::err(format!("Não foi possível escrever {shown}: {e}"));
     }
@@ -1060,6 +1068,90 @@ pub fn describe_call(name: &str, args: &Value, cwd: &Path) -> String {
     }
 }
 
+/// O que a interface precisa saber de uma chamada de ferramenta para exibi-la
+/// de forma estruturada (ex.: `● Editar(src/main.rs)` com diff das mudanças).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallInfo {
+    /// Nome interno da ferramenta (`read`, `edit`, `shell`, ...).
+    pub name: String,
+    /// Descrição textual usada no modo texto e na confirmação.
+    pub description: String,
+    /// Argumento curto mostrado entre parênteses no cabeçalho.
+    pub arg: String,
+    /// Mudança proposta por `edit`, para mostrar diff colorido.
+    pub change: Option<FileChange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileChange {
+    pub path: String,
+    pub old: String,
+    pub new: String,
+}
+
+/// Monta a visão estruturada de uma chamada de ferramenta.
+pub fn tool_call_info(name: &str, args: &Value, cwd: &Path, description: &str) -> ToolCallInfo {
+    let s = |k: &str| {
+        args.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let shown = |raw: &str| {
+        if raw.trim().is_empty() {
+            "(caminho vazio)".to_string()
+        } else {
+            display_path(cwd, &resolve_path(cwd, raw))
+        }
+    };
+    let arg = match name {
+        "read" | "write" | "edit" => shown(&s("path")),
+        "list" => {
+            let raw_path = s("path");
+            let path = if raw_path.trim().is_empty() {
+                ".".to_string()
+            } else {
+                shown(&raw_path)
+            };
+            let pattern = s("pattern");
+            if pattern.is_empty() {
+                path
+            } else {
+                format!("{path} {pattern}")
+            }
+        }
+        "grep" => {
+            let raw_path = s("path");
+            let pattern = truncate_line(&s("pattern"), 60);
+            if raw_path.trim().is_empty() || raw_path == "." {
+                format!("\"{pattern}\"")
+            } else {
+                format!("\"{pattern}\" em {}", shown(&raw_path))
+            }
+        }
+        "shell" => {
+            let first = s("command").lines().next().unwrap_or("").trim().to_string();
+            truncate_line(&first, 80)
+        }
+        _ => truncate_line(&args.to_string(), 80),
+    };
+    let change = if name == "edit" {
+        Some(FileChange {
+            path: shown(&s("path")),
+            old: s("old_string"),
+            new: s("new_string"),
+        })
+    } else {
+        None
+    };
+    ToolCallInfo {
+        name: name.to_string(),
+        description: description.to_string(),
+        arg,
+        change,
+    }
+}
+
 fn push_preview_line(lines: &mut Vec<String>, prefix: &str, raw: &str) {
     let clean = sanitize_terminal(raw);
     let truncated = clean.chars().count() > PREVIEW_MAX_LINE_CHARS;
@@ -1082,9 +1174,14 @@ fn preview_block(lines: &mut Vec<String>, prefix: &str, text: &str, max_lines: u
         push_preview_line(lines, prefix, line);
     }
     if all.len() > max_lines {
+        let omitted = all.len() - max_lines;
+        let label = if omitted == 1 {
+            "linha omitida"
+        } else {
+            "linhas omitidas"
+        };
         lines.push(format!(
-            "  … prévia truncada: {} linhas omitidas de {}",
-            all.len() - max_lines,
+            "  … prévia truncada: {omitted} {label} de {}",
             all.len()
         ));
     }
@@ -1241,10 +1338,9 @@ fn add_edit_context(lines: &mut Vec<String>, path: &Path, shown: &str, old: &str
         push_preview_line(lines, &format!("  {:>4}|", idx + 1), line);
     }
     if first > 0 || last < total {
-        lines.push(format!(
-            "  … ({} linhas do arquivo fora da prévia)",
-            total - (last - first)
-        ));
+        let omitted = total - (last - first);
+        let unit = if omitted == 1 { "linha" } else { "linhas" };
+        lines.push(format!("  … ({omitted} {unit} do arquivo fora da prévia)"));
     }
 }
 
@@ -1891,6 +1987,11 @@ mod tests {
         );
         assert!(!res.success, "{}", res.content);
         assert!(res.content.contains("grande demais"), "{}", res.content);
+        assert!(
+            !res.content.contains("use edit"),
+            "a mensagem não pode sugerir edit: {}",
+            res.content
+        );
         assert_eq!(
             fs::metadata(dir.path().join("grande.txt")).unwrap().len(),
             big.len() as u64
@@ -1906,6 +2007,26 @@ mod tests {
         assert!(!res.success, "{}", res.content);
         assert!(res.content.contains("grande demais"), "{}", res.content);
         assert!(!dir.path().join("novo_grande.txt").exists());
+    }
+
+    #[test]
+    fn edit_que_ultrapassa_o_limite_e_recusado_sem_alterar_o_arquivo() {
+        let (dir, ctx) = setup();
+        let mut original = String::from("Z");
+        original.push_str(&"a".repeat((MAX_EDIT_FILE_BYTES as usize) - 11));
+        fs::write(dir.path().join("quase.txt"), &original).unwrap();
+        let new_string = format!("Z{}", "b".repeat(100));
+        let res = execute_tool(
+            "edit",
+            &json!({"path": "quase.txt", "old_string": "Z", "new_string": new_string}),
+            &ctx,
+        );
+        assert!(!res.success, "{}", res.content);
+        assert!(res.content.contains("acima do limite"), "{}", res.content);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("quase.txt")).unwrap(),
+            original
+        );
     }
 
     #[test]

@@ -199,7 +199,7 @@ fn retoma_a_ultima_sessao_ou_a_sessao_escolhida() {
         .stdin
         .take()
         .unwrap()
-        .write_all(b"/custo\n/sair\n")
+        .write_all(b"/custo\n/nova\n/sessoes\n/sessoes 1\n/sair\n")
         .unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "{out:?}");
@@ -209,6 +209,10 @@ fn retoma_a_ultima_sessao_ou_a_sessao_escolhida() {
         "{stdout}"
     );
     assert!(stdout.contains("S5-br-sp"), "{stdout}");
+    let new_conversation = stdout.split_once("Conversa nova.").unwrap().1;
+    assert!(new_conversation.contains("Sessões desta pasta"), "{stdout}");
+    assert!(new_conversation.contains("Sessão retomada"), "{stdout}");
+    assert!(new_conversation.contains("primeira conversa"), "{stdout}");
 
     let out = base_command(dir.path(), &config)
         .args(["sessoes", "--limpar"])
@@ -928,4 +932,38 @@ fn resposta_final_vazia_apos_ferramenta_sai_com_codigo_1() {
     );
     assert_eq!(server.captured().len(), 2, "ferramenta + resposta final");
     assert!(stdout.trim().is_empty(), "stdout: {stdout:?}");
+}
+
+#[test]
+fn modo_texto_por_pipe_le_tarefas_e_encerra_com_sair() {
+    let server = MockServer::start(vec![(
+        200,
+        vec![("Content-Type", "text/event-stream".to_string())],
+        completed_sse(vec![message_item("Olá do pipe.")], 12, 5),
+    )]);
+    let dir = tempfile::tempdir().unwrap();
+    let config = empty_config(&dir);
+    let mut child = base_command(dir.path(), &config)
+        .env("MARITACA_API_KEY", "chave-falsa")
+        .env("NINHO_BASE_URL", server.base_url())
+        .env("NINHO_PLAIN", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"oi\n/sair\n").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(stdout.contains("Olá do pipe."), "stdout: {stdout}");
+    assert!(
+        !stdout.contains('\x1b'),
+        "sem escapes ANSI em pipe: {stdout:?}"
+    );
+    assert_eq!(server.captured().len(), 1, "uma requisição");
 }

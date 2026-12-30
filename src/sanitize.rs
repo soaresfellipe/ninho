@@ -26,7 +26,11 @@ pub fn sanitize_terminal(input: &str) -> String {
                 }
             }
             c if c.is_control() => {}
-            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {}
+            '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => {}
             c => out.push(c),
         }
     }
@@ -95,6 +99,8 @@ mod tests {
     fn remove_controle_e_bidi() {
         let input = "a\u{0007}b\u{0008}c\u{202e}txt.exe\u{202c}d\u{009b}2J";
         assert_eq!(sanitize_terminal(input), "abctxt.exed");
+        let marks = "a\u{200e}b\u{200f}c\u{061c}d";
+        assert_eq!(sanitize_terminal(marks), "abcd");
     }
 
     #[test]
