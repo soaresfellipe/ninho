@@ -189,6 +189,8 @@ Precedência: padrões < arquivo < variáveis de ambiente < flags da linha de co
 
 ## Desenvolvimento
 
+Para preparar o ambiente e abrir seu primeiro PR, leia o [guia de contribuição](CONTRIBUTING.md). Para relatar uma falha em particular, siga a [política de segurança](SECURITY.md).
+
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
