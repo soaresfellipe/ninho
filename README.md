@@ -219,6 +219,10 @@ Estrutura:
 - O custo é estimado com os preços de tabela padrão; promoções de horário, Flex e Batch não são consideradas.
 - Ainda não há ferramentas nativas da Maritaca (busca na web, execução de código no servidor etc.).
 
+## Privacidade e suporte
+
+Para informações sobre o envio à API e os arquivos locais, veja [Privacidade](PRIVACIDADE.md). Se algo não funcionar, consulte [Solução de problemas](docs/solucao-de-problemas.md).
+
 ## Licença
 
 MIT — veja [LICENSE](LICENSE).
