@@ -3,12 +3,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 
 use ninho::agent::{Agent, AgentConfig, AgentError};
-use ninho::client::MaritacaClient;
+use ninho::client::{LlmClient, MaritacaClient};
 use ninho::commands::{self, MessageLevel};
 use ninho::config::{self, Config, ConfigOverrides};
+use ninho::diagnostico::{self, ClienteComLog, Evento, Log};
 use ninho::sanitize::sanitize_terminal;
 use ninho::tui;
 use ninho::ui::TerminalUi;
@@ -49,10 +50,61 @@ struct Cli {
     /// URL base da API da Maritaca (padrão: https://chat.maritaca.ai/api)
     #[arg(long, value_name = "URL")]
     base_url: Option<String>,
+
+    /// Arquivo local de diagnóstico JSONL (alternativa: NINHO_LOG)
+    #[arg(long, global = true, value_name = "ARQUIVO")]
+    log: Option<PathBuf>,
+
+    #[command(subcommand)]
+    comando: Option<Comando>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Comando {
+    /// Gera um rascunho de issue para revisão, sem enviar nada
+    RelatarErro,
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let log_path = cli.log.clone().or_else(|| {
+        std::env::var_os("NINHO_LOG")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    if matches!(cli.comando, Some(Comando::RelatarErro)) {
+        return match diagnostico::rascunho(log_path.as_deref()) {
+            Ok(texto) => {
+                print!("{texto}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("erro ao ler o log de diagnóstico: {e}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    let log = match log_path.as_deref().map(Log::novo).transpose() {
+        Ok(log) => log,
+        Err(e) => {
+            eprintln!("erro ao criar o log de diagnóstico: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let status = executar(cli, log.as_ref());
+    if let Some(aviso) = log.as_ref().and_then(Log::aviso) {
+        eprintln!("aviso: {aviso}");
+    }
+    status
+}
+
+fn executar(cli: Cli, log: Option<&Log>) -> ExitCode {
+    let registrar = |evento| {
+        if let Some(log) = log {
+            log.registrar(evento);
+        }
+    };
+    registrar(Evento::Inicio);
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let env = |key: &str| std::env::var(key).ok();
 
@@ -67,12 +119,14 @@ fn main() -> ExitCode {
     let config = match config::resolve(overrides, &env) {
         Ok(c) => c,
         Err(e) => {
+            registrar(Evento::ConfiguracaoInvalida);
             eprintln!("erro: {}", sanitize_terminal(&e.to_string()));
             return ExitCode::from(2);
         }
     };
 
     if let Err(message) = check_api_key(&config, &env) {
+        registrar(Evento::ChaveAusente);
         eprintln!("{message}");
         return ExitCode::from(1);
     }
@@ -80,15 +134,21 @@ fn main() -> ExitCode {
     let client = match MaritacaClient::from_config(&config) {
         Ok(c) => c,
         Err(e) => {
+            registrar(Evento::FalhaDeRede);
             eprintln!("erro: {}", sanitize_terminal(&e.to_string()));
             return ExitCode::from(1);
         }
     };
     let agent_config = AgentConfig::from_config(&config, cwd.clone());
-    let mut agent = Agent::new(Box::new(client), agent_config);
+    let client: Box<dyn LlmClient> = match log {
+        Some(log) => Box::new(ClienteComLog(client, log.clone())),
+        None => Box::new(client),
+    };
+    let mut agent = Agent::new(client, agent_config);
 
     if let Some(prompt) = cli.prompt {
         if prompt.trim().is_empty() {
+            registrar(Evento::PromptVazio);
             eprintln!("erro: a tarefa passada em -p/--prompt não pode ser vazia.");
             return ExitCode::from(2);
         }
@@ -96,6 +156,7 @@ fn main() -> ExitCode {
         return match agent.run_turn(&prompt, &mut ui) {
             Ok(result) => {
                 if result.text.trim().is_empty() {
+                    registrar(Evento::RespostaVazia);
                     ui.error("a resposta final do modelo veio vazia (sem texto).");
                     ExitCode::from(1)
                 } else {

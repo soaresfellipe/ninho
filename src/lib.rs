@@ -4,6 +4,7 @@ pub mod client;
 pub mod commands;
 pub mod complete;
 pub mod config;
+pub mod diagnostico;
 pub mod diff;
 pub mod highlight;
 pub mod input;

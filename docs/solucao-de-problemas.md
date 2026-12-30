@@ -11,3 +11,11 @@
 | Teste falha ao abrir conexão | Os testes não exigem chave real, mas precisam de acesso ao loopback para a API simulada. Confira as restrições do ambiente. |
 
 Se continuar acontecendo, registre a versão de `ninho --version`, o sistema operacional e o menor exemplo com arquivos e prompts fictícios. Não publique chaves, dados pessoais, históricos ou logs integrais.
+
+## Gerar um rascunho de relato
+
+1. Reproduza com `ninho --log "<pasta-privada>/diagnostico.log"`, usando um arquivo que ainda não exista, fora do repositório. O formato é JSONL, com categorias de erros, não os textos do servidor. Para escolher o arquivo por variável de ambiente, use `NINHO_LOG`; `--log` tem prioridade. No Windows, escolha uma pasta privada, pois o log herda as permissões dela.
+2. Rode `ninho relatar-erro --log "<pasta-privada>/diagnostico.log"`. O comando imprime um rascunho em Markdown com a última falha identificada, versão do CLI e sistema. Ele não usa a chave da Maritaca nem envia ou publica nada. Sem um arquivo indicado, imprime um modelo em branco.
+3. Revise o texto e acrescente passos com dados fictícios. Se quiser compartilhar, abra uma [issue](https://github.com/soaresfellipe/ninho/issues/new/choose) manualmente (falhas de segurança: veja a [política](../SECURITY.md)).
+
+Ao atingir 1 MiB, o ninho para de registrar eventos e avisa ao encerrar. O arquivo continua legível pelo comando. Não há rotação nem exclusão automática: escolha outro nome para uma nova sessão e apague os logs depois de usá-los.
