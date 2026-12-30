@@ -175,7 +175,7 @@ fn retoma_a_ultima_sessao_ou_a_sessao_escolhida() {
     assert!(out.status.success(), "{out:?}");
     let menu = String::from_utf8_lossy(&out.stderr);
     assert!(
-        menu.contains("1. outra conversa") && menu.contains("2. primeira conversa"),
+        menu.contains("· outra conversa") && menu.contains("· primeira conversa"),
         "{menu}"
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "c");
@@ -228,6 +228,7 @@ fn continuar_sem_sessoes_comeca_conversa_nova_em_vez_de_falhar() {
     let config = empty_config(&dir);
     let mut child = base_command(dir.path(), &config)
         .args(["-c"])
+        .env("MARITACA_API_KEY", "chave-falsa")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
