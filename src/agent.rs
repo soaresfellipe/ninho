@@ -695,7 +695,11 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let completion = call_completion(
                 vec![
-                    ("call_1", "write", r#"{"path":"primeiro.txt","content":"1"}"#),
+                    (
+                        "call_1",
+                        "write",
+                        r#"{"path":"primeiro.txt","content":"1"}"#,
+                    ),
                     ("call_2", "write", r#"{"path":"segundo.txt","content":"2"}"#),
                 ],
                 false,
