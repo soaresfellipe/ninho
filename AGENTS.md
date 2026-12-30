@@ -16,7 +16,7 @@ O ninho é um CLI Rust (edição 2024, MSRV 1.88) para os modelos da Maritaca AI
 - `src/main.rs` liga os argumentos e a configuração ao modo interativo ou `-p`.
 - `src/agent.rs` orquestra o cliente e as ferramentas; `src/client.rs` envia requisições e processa o stream da Responses API.
 - `src/tools.rs` contém as ferramentas e verifica os caminhos; `src/instructions.rs` carrega instruções do projeto.
-- `src/config.rs` resolve TOML, ambiente e argumentos. `src/ui.rs` renderiza a saída; `src/sanitize.rs` filtra sequências de controle.
+- `src/config.rs` resolve TOML, ambiente e argumentos. `src/tui.rs` cuida do terminal em tela cheia, `src/app.rs` trata eventos e layout, e `src/transcript.rs` renderiza a conversa. `src/ui.rs` cuida do modo texto e de `-p`; `src/sanitize.rs` filtra sequências de controle.
 - `tests/cli.rs` testa o binário com processos isolados, diretórios temporários e um servidor local. Use dados sintéticos, sem chamadas reais à Maritaca nos testes.
 
 ## Ao mudar o comportamento

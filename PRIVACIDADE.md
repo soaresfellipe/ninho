@@ -6,7 +6,7 @@ O provedor padrão é a [Maritaca AI](https://www.maritaca.ai/). O CLI pede `sto
 
 ## Histórico de entrada
 
-O modo interativo mantém o histórico de entrada nestes caminhos:
+A interface interativa em tela cheia mantém o histórico de entrada nestes caminhos:
 
 - Windows: `%APPDATA%\ninho\history.txt`.
 - Linux e macOS: `$XDG_CONFIG_HOME/ninho/history.txt` ou, se `XDG_CONFIG_HOME` não estiver definida, `~/.config/ninho/history.txt`.

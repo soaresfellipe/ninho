@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
     paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'benches/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - '.config/nextest.toml'
       - 'clippy.toml'
       - '.github/workflows/quality.yml'

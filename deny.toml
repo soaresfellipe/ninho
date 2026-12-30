@@ -9,6 +9,11 @@ allow = [
     "Unicode-3.0",
 ]
 
+[[licenses.exceptions]]
+# Licença permissiva desta dependência indireta do ratatui.
+crate = "foldhash@0.2.0"
+allow = ["Zlib"]
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
