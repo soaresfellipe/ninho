@@ -3,8 +3,17 @@ name: QA interativo
 on:
   pull_request:
     paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/agent.rs'
+      - 'src/client.rs'
       - 'src/main.rs'
       - 'src/app.rs'
+      - 'src/commands.rs'
+      - 'src/complete.rs'
+      - 'src/input.rs'
+      - 'src/tui.rs'
+      - 'src/transcript.rs'
       - 'src/ui.rs'
       - 'tests/cli.rs'
       - '.github/workflows/interactive-qa.yml'
@@ -41,12 +50,14 @@ jobs:
               encoding="utf-8", timeout=15, dimensions=(32, 120),
           ) as terminal:
               terminal.logfile_read = sys.stdout
-              terminal.expect_exact("›")
-              terminal.sendline("/ajuda")
-              terminal.expect_exact("/modelo")
-              terminal.sendline("Responda em uma linha")
+              terminal.expect_exact("\x1b[?1049h")
+              terminal.expect_exact("Enter envia")
+              terminal.send("/ajuda\r")
+              terminal.expect_exact("mostra os modelos disponíveis")
+              terminal.send("Responda em uma linha\r")
               terminal.expect_exact("Resposta simulada do ninho.")
-              terminal.sendline("/sair")
+              terminal.send("/sair\r")
+              terminal.expect_exact("\x1b[?1049l")
               terminal.expect_exact("1 passed")
               terminal.expect(pexpect.EOF)
           if terminal.exitstatus != 0:

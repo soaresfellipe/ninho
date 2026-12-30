@@ -449,6 +449,7 @@ fn qa_interativo() {
         .env("APPDATA", dir.path())
         .env("HOME", dir.path())
         .env("USERPROFILE", dir.path())
+        .env_remove("NINHO_PLAIN")
         .env("NO_PROXY", "127.0.0.1")
         .status()
         .unwrap();
