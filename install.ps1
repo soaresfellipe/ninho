@@ -21,14 +21,20 @@ param(
             if ($url.Scheme -ne 'https' -or $hostsConfiaveis -notcontains $url.Host) {
                 throw "Origem não confiável: $url"
             }
-            $resposta = Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $OutFile `
-                -MaximumRedirection 0 -SkipHttpErrorCheck
+            try {
+                $resposta = Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $OutFile `
+                    -MaximumRedirection 0 -SkipHttpErrorCheck
+            } catch {
+                $resposta = $_.Exception.Response
+                if ($null -eq $resposta) { throw }
+            }
             $codigo = [int]$resposta.StatusCode
             if ($codigo -ge 300 -and $codigo -le 399) {
                 if ($salto -eq 5) { throw 'Excesso de redirecionamentos.' }
                 $location = $resposta.Headers.Location
                 if (-not $location) { $location = $resposta.Headers['Location'] }
                 if (-not $location) { throw 'Redirecionamento sem cabeçalho Location.' }
+                if ($location -is [Array]) { $location = $location[0] }
                 $url = if ($location -is [Uri] -and $location.IsAbsoluteUri) {
                     $location
                 } else {
@@ -45,6 +51,12 @@ param(
     $architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
     if ($env:OS -ne 'Windows_NT' -or $architecture -ne 'X64') {
         throw 'O instalador do ninho suporta apenas Windows x64.'
+    }
+
+    # Não sombreia um ninho gerenciado pelo Cargo.
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+    if (Test-Path -LiteralPath (Join-Path $cargoHome 'bin\ninho.exe')) {
+        throw 'Este ninho foi instalado pelo Cargo. Atualize com `cargo install --force --git https://github.com/soaresfellipe/ninho` ou, no clone atualizado, `cargo install --force --path .`.'
     }
 
     $repository = 'soaresfellipe/ninho'
@@ -87,17 +99,26 @@ param(
         }
 
         Expand-Archive -LiteralPath $archive -DestinationPath $stage
-        Move-Item -LiteralPath (Join-Path $stage 'ninho.exe') -Destination (Join-Path $bin 'ninho.exe') -Force
+        $destino = Join-Path $bin 'ninho.exe'
+        if (Test-Path -LiteralPath $destino -PathType Container) {
+            throw "O destino $destino é um diretório; libere-o para instalar o executável."
+        }
+        Move-Item -LiteralPath (Join-Path $stage 'ninho.exe') -Destination $destino -Force
     } finally {
         Remove-Item -LiteralPath $stage -Recurse -Force
     }
 
     if (-not $NoPath) {
-        $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-        if ($bin -notin ($userPath -split ';')) {
-            $newPath = if ($userPath) { "$bin;$userPath" } else { $bin }
-            [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
+        # Grava o valor bruto preservando o tipo do registro: o Path do usuário
+        # costuma ser REG_EXPAND_SZ e gravar REG_SZ congelaria entradas %VAR%.
+        $chave = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+        $bruto = $chave.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($null -eq $bruto) {
+            $chave.SetValue('Path', $bin, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+        } elseif ($bin -notin ([string]$bruto -split ';')) {
+            $chave.SetValue('Path', "$bin;$bruto", $chave.GetValueKind('Path'))
         }
+        $chave.Dispose()
         if ($bin -notin ($env:Path -split ';')) {
             $env:Path = "$bin;$env:Path"
         }

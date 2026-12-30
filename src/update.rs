@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use reqwest::Url;
 use reqwest::blocking::Client;
-use reqwest::redirect::Policy;
+use reqwest::redirect::{Attempt, Policy};
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -41,7 +41,7 @@ pub fn run() -> Result<String> {
     let client = Client::builder()
         .user_agent(concat!("ninho/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(120))
-        .redirect(Policy::none())
+        .redirect(politica(ORIGENS))
         .build()?;
     update(
         &client,
@@ -102,30 +102,40 @@ fn release_target() -> Result<&'static str> {
     }
 }
 
-/// Segue redirecionamentos manualmente (no máximo cinco requisições),
-/// provando a origem da lista em cada salto, antes de fazer a requisição.
-fn seguir(client: &Client, url: &str, origens: &[&str]) -> Result<reqwest::blocking::Response> {
-    let mut url = Url::parse(url)?;
-    for _ in 0..5 {
-        let origem = match (url.scheme(), url.host_str()) {
-            (esquema, Some(host)) => format!("{esquema}://{host}"),
-            _ => return Err(format!("origem não confiável: {url}").into()),
-        };
-        if !origens.contains(&origem.as_str()) {
-            return Err(format!("origem não confiável: {url}").into());
-        }
-        let response = client.get(url.clone()).send()?;
-        if !response.status().is_redirection() {
-            return Ok(response);
-        }
-        let location = response
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|valor| valor.to_str().ok())
-            .ok_or("redirecionamento sem cabeçalho Location")?;
-        url = url.join(location)?;
+/// Origem confiável: esquema e host exatos da lista (HTTPS em produção).
+fn confiavel(url: &Url, origens: &[&str]) -> bool {
+    match (url.scheme(), url.host_str()) {
+        (esquema, Some(host)) => origens.contains(&format!("{esquema}://{host}").as_str()),
+        _ => false,
     }
-    Err("excesso de redirecionamentos".into())
+}
+
+/// Política do cliente: prova a origem de cada salto de redirecionamento
+/// antes da requisição seguinte e recusa qualquer origem fora da lista.
+fn politica(origens: &'static [&'static str]) -> Policy {
+    Policy::custom(move |attempt: Attempt| {
+        if confiavel(attempt.url(), origens) {
+            Attempt::follow()
+        } else {
+            Attempt::error(format!("origem não confiável: {}", attempt.url()))
+        }
+    })
+}
+
+/// Valida a origem da URL inicial e envia a requisição.
+fn buscar(client: &Client, url: &str, origens: &[&str]) -> Result<reqwest::blocking::Response> {
+    let url = Url::parse(url)?;
+    if !confiavel(&url, origens) {
+        return Err(format!("origem não confiável: {url}").into());
+    }
+    client.get(url).send().map_err(|erro| {
+        // O Display do reqwest não inclui a mensagem da política.
+        if erro.is_redirect() {
+            format!("origem não confiável ({erro}).").into()
+        } else {
+            erro.into()
+        }
+    })
 }
 
 fn update(
@@ -137,7 +147,7 @@ fn update(
     origens: &[&str],
 ) -> Result<String> {
     let target = release_target()?;
-    let response = seguir(client, latest, origens)?;
+    let response = buscar(client, latest, origens)?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Err("nenhuma versão pública encontrada no GitHub Releases".into());
     }
@@ -153,11 +163,11 @@ fn update(
 
     let asset = format!("ninho-{target}.zip");
     let base = format!("{downloads}/{}", release.tag_name);
-    let sums = seguir(client, &format!("{base}/SHA256SUMS"), origens)?
+    let sums = buscar(client, &format!("{base}/SHA256SUMS"), origens)?
         .error_for_status()?
         .text()?;
     let expected = checksum(&sums, &asset)?;
-    let archive = seguir(client, &format!("{base}/{asset}"), origens)?
+    let archive = buscar(client, &format!("{base}/{asset}"), origens)?
         .error_for_status()?
         .bytes()?;
     if !sha256(&archive).eq_ignore_ascii_case(expected) {
@@ -246,7 +256,7 @@ mod tests {
         tag: &str,
         valid_checksum: bool,
         requests: usize,
-        origens: &[&str],
+        origens: &'static [&'static str],
         redirect: Option<String>,
         exe: &Path,
     ) -> (Result<String>, Vec<String>) {
@@ -308,6 +318,7 @@ mod tests {
         });
         let client = Client::builder()
             .no_proxy()
+            .redirect(politica(origens))
             .timeout(Duration::from_secs(3))
             .build()
             .unwrap();
@@ -420,6 +431,26 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("não confiável"));
         assert_eq!(paths, Vec::<String>::new());
         assert_eq!(fs::read(&exe).unwrap(), b"binario antigo");
+    }
+
+    #[test]
+    fn only_allows_https_origins_from_the_list() {
+        assert!(confiavel(
+            &Url::parse("https://github.com/x").unwrap(),
+            ORIGENS
+        ));
+        assert!(!confiavel(
+            &Url::parse("http://github.com/x").unwrap(),
+            ORIGENS
+        ));
+        assert!(!confiavel(
+            &Url::parse("https://evil.invalid/x").unwrap(),
+            ORIGENS
+        ));
+        assert!(!confiavel(
+            &Url::parse("https://github.com.evil.invalid/x").unwrap(),
+            ORIGENS
+        ));
     }
 
     #[test]

@@ -47,6 +47,12 @@ case "$(uname -s)/$(uname -m)" in
     *) fail 'Não há um binário do ninho para este sistema e arquitetura.' ;;
 esac
 
+# Não sombreia um ninho gerenciado pelo Cargo.
+cargo_bin=${CARGO_HOME:-$HOME/.cargo}/bin
+if [ -x "$cargo_bin/ninho" ]; then
+    fail 'Este ninho foi instalado pelo Cargo. Atualize com `cargo install --force --git https://github.com/soaresfellipe/ninho` ou, no clone atualizado, `cargo install --force --path .`.'
+fi
+
 repo=https://github.com/soaresfellipe/ninho
 [ "$#" -le 1 ] || fail 'Uso: sh install.sh [vX.Y.Z]'
 if [ "$#" -eq 0 ]; then
