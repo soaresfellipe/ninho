@@ -133,19 +133,20 @@ fn main() -> ExitCode {
             Err(e) => return session_error(e),
         };
         if entries.is_empty() {
-            return session_error("não há sessões disponíveis nesta pasta.");
-        }
-        let entry = if cli.resume_pick {
-            match pick_session(&entries) {
-                Ok(Some(entry)) => entry,
-                Ok(None) => return ExitCode::SUCCESS,
-                Err(e) => return session_error(e),
-            }
+            eprintln!("aviso: não há sessões salvas nesta pasta; começando uma conversa nova.");
         } else {
-            &entries[0]
-        };
-        if let Err(e) = agent.resume(entry, cli.model.is_some()) {
-            return session_error(e);
+            let entry = if cli.resume_pick {
+                match pick_session(&entries) {
+                    Ok(Some(entry)) => entry,
+                    Ok(None) => return ExitCode::SUCCESS,
+                    Err(e) => return session_error(e),
+                }
+            } else {
+                &entries[0]
+            };
+            if let Err(e) = agent.resume(entry, cli.model.is_some()) {
+                return session_error(e);
+            }
         }
     }
 

@@ -209,7 +209,7 @@ fn retoma_a_ultima_sessao_ou_a_sessao_escolhida() {
         "{stdout}"
     );
     assert!(stdout.contains("S5-br-sp"), "{stdout}");
-    let new_conversation = stdout.split_once("Conversa nova.").unwrap().1;
+    let new_conversation = stdout.split_once("a anterior continua salva").unwrap().1;
     assert!(new_conversation.contains("Sessões desta pasta"), "{stdout}");
     assert!(new_conversation.contains("Sessão retomada"), "{stdout}");
     assert!(new_conversation.contains("primeira conversa"), "{stdout}");
@@ -220,6 +220,24 @@ fn retoma_a_ultima_sessao_ou_a_sessao_escolhida() {
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stdout).contains("removidas: 0"));
+}
+
+#[test]
+fn continuar_sem_sessoes_comeca_conversa_nova_em_vez_de_falhar() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = empty_config(&dir);
+    let mut child = base_command(dir.path(), &config)
+        .args(["-c"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"/sair\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("não há sessões salvas"), "{stderr}");
 }
 
 #[test]
