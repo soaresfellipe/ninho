@@ -51,11 +51,11 @@ jobs:
           ) as terminal:
               terminal.logfile_read = sys.stdout
               terminal.expect_exact("\x1b[?1049h")
-              terminal.expect_exact("Enter envia")
+              terminal.expect_exact("Digite uma tarefa")
               terminal.send("/ajuda\r")
-              terminal.expect_exact("mostra os modelos disponíveis")
-              terminal.send("Responda em uma linha\r")
-              terminal.expect_exact("Resposta simulada do ninho.")
+              terminal.expect_exact("Teclado:")
+              terminal.send("Responda\r")
+              terminal.expect_exact("RespostaSimulada.")
               terminal.send("/sair\r")
               terminal.expect_exact("\x1b[?1049l")
               terminal.expect_exact("1 passed")

@@ -5,3 +5,4 @@
 /config.local.toml
 *.log
 /.factory/agent-readiness-report*.json
+/.factory/readiness-report*.json

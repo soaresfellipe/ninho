@@ -21,9 +21,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Medir a taxa de sanitização
-        run: cargo bench --locked --bench sanitizacao | tee benchmark.txt
+        run: |
+          export CRITERION_HOME="$(mktemp -d "$RUNNER_TEMP/criterion.XXXXXX")"
+          cargo bench --locked --bench sanitizacao 2>&1 | tee benchmark.txt
         shell: bash
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
           name: benchmark-sanitizacao
