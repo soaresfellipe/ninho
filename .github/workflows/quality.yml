@@ -40,6 +40,17 @@ jobs:
         run: cargo machete
       - name: Complexidade cognitiva
         run: cargo clippy --locked --all-targets -- -D clippy::cognitive_complexity
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Identificar blocos Rust duplicados
+        run: npx --yes jscpd@5.5.0 --format rust --min-lines 10 --min-tokens 90 --reporters console,json --output duplicacao src
+      - uses: actions/upload-artifact@v4
+        with:
+          name: duplicacao-rust
+          path: duplicacao/jscpd-report.json
+          if-no-files-found: error
+          retention-days: 14
 
   coverage:
     name: Cobertura e testes intermitentes
