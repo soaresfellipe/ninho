@@ -110,6 +110,9 @@ Sem `--auto`, ferramentas que alteram arquivos, rodam comandos ou acessam caminh
 | `--show-reasoning` | Mostra o raciocínio (resumo no S5; texto puro no S5-nano) |
 | `--max-output-tokens <N>` | Limite de tokens de saída por resposta |
 | `--base-url <URL>` | URL base da API (padrão: `https://chat.maritaca.ai/api`) |
+| `--log <ARQUIVO>` | Grava diagnóstico local JSONL; não sobrescreve um arquivo existente |
+
+Use `ninho relatar-erro --log <ARQUIVO>` para ler um diagnóstico e gerar um rascunho, sem publicar nada. Veja o [guia de diagnóstico](docs/solucao-de-problemas.md#gerar-um-rascunho-de-relato).
 
 ## Modelos e preços
 
@@ -191,6 +194,7 @@ Variáveis de ambiente:
 | `NINHO_SHELL_TIMEOUT_SECS` | `shell_timeout_secs` |
 | `NINHO_BASE_URL` | `base_url` |
 | `NINHO_CONFIG` | Caminho do arquivo de configuração |
+| `NINHO_LOG` | Caminho do log opcional, quando `--log` não é usado (não é uma chave TOML) |
 
 Precedência: padrões < arquivo < variáveis de ambiente < flags da linha de comando.
 
