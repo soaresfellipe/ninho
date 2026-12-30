@@ -26,7 +26,7 @@ sha2 = "0.10.9"
 tempfile = "3.27.0"
 toml = "1.2.3"
 unicode-width = "0.2.2"
-zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "9.7.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.177"
