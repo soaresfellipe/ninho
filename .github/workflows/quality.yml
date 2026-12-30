@@ -1,0 +1,103 @@
+name: Qualidade Rust
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'benches/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.config/nextest.toml'
+      - 'clippy.toml'
+      - '.github/workflows/quality.yml'
+  schedule:
+    - cron: '40 7 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  static:
+    name: Manutenibilidade
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-machete
+      - name: Limite de 120 KiB por arquivo-fonte
+        run: |
+          grandes=$(find src tests -type f -name '*.rs' -size +122880c -print)
+          if [ -n "$grandes" ]; then
+            printf 'Divida os arquivos Rust que passam de 120 KiB:\n%s\n' "$grandes" >&2
+            exit 1
+          fi
+      - name: Dependências não usadas
+        run: cargo machete
+      - name: Complexidade cognitiva
+        run: cargo clippy --locked --all-targets -- -D clippy::cognitive_complexity
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Identificar blocos Rust duplicados
+        run: npx --yes jscpd@5.5.0 --format rust --min-lines 10 --min-tokens 90 --reporters console,json --output duplicacao src
+      - uses: actions/upload-artifact@v4
+        with:
+          name: duplicacao-rust
+          path: duplicacao/jscpd-report.json
+          if-no-files-found: error
+          retention-days: 14
+
+  coverage:
+    name: Cobertura e testes intermitentes
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov,cargo-nextest
+      - name: Cobertura de linhas e relatório de duração por teste
+        run: cargo llvm-cov nextest --locked --profile ci --fail-under-lines 65 --lcov --output-path coverage.lcov
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: cobertura-e-testes
+          path: |
+            coverage.lcov
+            target/**/junit.xml
+          retention-days: 14
+
+  build:
+    name: Tempo de compilação e tamanho do binário
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Medir compilação limpa de release
+        run: cargo build --release --locked --timings
+      - name: Medir binário antes do empacotamento
+        run: |
+          bytes=$(stat -c %s target/release/ninho)
+          printf '### Tamanho do binário Linux\n\n- %s bytes, antes do empacotamento\n' "$bytes" | tee -a "$GITHUB_STEP_SUMMARY" > binary-size.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tempos-e-tamanho
+          path: |
+            binary-size.md
+            target/cargo-timings/cargo-timing.html
+          if-no-files-found: error
+          retention-days: 14

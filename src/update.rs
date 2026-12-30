@@ -1,5 +1,4 @@
 use std::error::Error;
-use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
@@ -142,11 +141,7 @@ fn update(
 }
 
 fn sha256(bytes: &[u8]) -> String {
-    let mut hex = String::with_capacity(64);
-    for byte in Sha256::digest(bytes) {
-        write!(hex, "{byte:02x}").expect("escrever em String não falha");
-    }
-    hex
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 fn checksum<'a>(sums: &'a str, asset: &str) -> Result<&'a str> {

@@ -37,9 +37,21 @@ jobs:
       - name: Build de release
         run: cargo build --release
 
+      - name: Artefato Windows para verificação
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v6
+        with:
+          name: ninho-windows
+          path: target/release/ninho.exe
+          if-no-files-found: error
+
   msrv:
-    name: MSRV (1.88)
-    runs-on: ubuntu-latest
+    name: MSRV (1.88) · ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v5
 

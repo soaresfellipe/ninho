@@ -1,0 +1,56 @@
+name: Instruções de agentes
+
+on:
+  pull_request:
+    paths:
+      - 'AGENTS.md'
+      - 'Cargo.toml'
+      - '.github/workflows/agents.yml'
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  commands:
+    name: Conferir comandos e caminhos de AGENTS.md
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Validar sem compilar ou editar fontes
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          import shlex
+          import subprocess
+          import tomllib
+
+          doc = Path("AGENTS.md").read_text(encoding="utf-8")
+          msrv = tomllib.loads(Path("Cargo.toml").read_text())["package"]["rust-version"]
+          version = f"{msrv}.0" if msrv.count(".") == 1 else msrv
+          commands = re.findall(r"`(cargo [^`\n]+)`", doc)
+          if not commands or not any(c.startswith(f"cargo +{version} ") for c in commands):
+              raise SystemExit(f"AGENTS.md precisa listar comandos incluindo o Rust {version}")
+          subprocess.run(["rustup", "toolchain", "install", version, "--profile", "minimal"], check=True)
+
+          for command in commands:
+              _, *args = shlex.split(command)
+              toolchain = [args.pop(0)] if args[0].startswith("+") else []
+              if toolchain not in ([], [f"+{version}"]):
+                  raise SystemExit(f"Versão inesperada: {command}")
+              if not args or args[0] not in {"build", "run", "fmt", "clippy", "test"}:
+                  raise SystemExit(f"Comando não validado: {command}")
+              cargo_args = args[:args.index("--")] if "--" in args else args
+              subprocess.run(["cargo", *toolchain, *cargo_args, "--help"], stdout=subprocess.DEVNULL, check=True)
+              print(f"Cargo reconhece: {command}")
+
+          for source in re.findall(r"`((?:src|tests)/[^`\n]+)`", doc):
+              if not Path(source).is_file():
+                  raise SystemExit(f"Caminho ausente em AGENTS.md: {source}")
+          PY
