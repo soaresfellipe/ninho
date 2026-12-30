@@ -1,3 +1,7 @@
 /target
 .env
+.env.*
+!.env.example
+/config.local.toml
 *.log
+/.factory/agent-readiness-report*.json
