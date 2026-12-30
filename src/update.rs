@@ -115,10 +115,10 @@ fn confiavel(url: &Url, origens: &[&str]) -> bool {
 fn politica(origens: &'static [&'static str]) -> Policy {
     Policy::custom(move |attempt: Attempt| {
         if confiavel(attempt.url(), origens) {
-            Attempt::follow()
-        } else {
-            Attempt::error(format!("origem não confiável: {}", attempt.url()))
+            return attempt.follow();
         }
+        let url = attempt.url().clone();
+        attempt.error(format!("origem não confiável: {url}"))
     })
 }
 
