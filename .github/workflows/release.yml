@@ -111,3 +111,37 @@ jobs:
           if [[ "$core" != *-* ]]; then
             gh release edit "$tag" --draft=false --latest
           fi
+
+  check-draft:
+    name: Validar rascunho · ${{ matrix.os }}
+    needs: release
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    permissions:
+      contents: write
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Baixar a release privada para o teste
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = true
+          gh release download "$GITHUB_REF_NAME" --dir "$RUNNER_TEMP/draft-assets/$GITHUB_REF_NAME"
+      - name: Validar instalação Windows
+        if: runner.os == 'Windows'
+        run: python -u .github/release-smoke.py
+      - name: Validar instalação Unix
+        if: runner.os != 'Windows'
+        run: python -u .github/release-unix.py
