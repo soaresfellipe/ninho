@@ -432,6 +432,117 @@ fn message_item(text: &str) -> Value {
     })
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn tela_cheia_funciona_sem_relatorio_da_posicao_do_cursor() {
+    use std::fs::File;
+    use std::io::{self, Read};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::CommandExt;
+    use std::time::{Duration, Instant};
+
+    fn expect(pty: &mut File, output: &mut Vec<u8>, pattern: &[u8]) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !output.windows(pattern.len()).any(|bytes| bytes == pattern) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let mut fd = libc::pollfd {
+                fd: pty.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: fd aponta para um único descritor válido durante a chamada.
+            match unsafe { libc::poll(&mut fd, 1, remaining.as_millis() as i32) } {
+                -1 => return Err(io::Error::last_os_error()),
+                0 => return Err(io::Error::new(io::ErrorKind::TimedOut, "PTY sem saída")),
+                _ => {}
+            }
+            let mut chunk = [0; 4096];
+            let count = pty.read(&mut chunk)?;
+            if count == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "PTY encerrou"));
+            }
+            output.extend_from_slice(&chunk[..count]);
+        }
+        Ok(())
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![(
+        200,
+        vec![("Content-Type", "text/event-stream".to_string())],
+        completed_sse(vec![message_item("RespostaSimulada.")], 2, 3),
+    )]);
+    let mut master = -1;
+    let mut slave = -1;
+    let size = libc::winsize {
+        ws_row: 30,
+        ws_col: 100,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: openpty recebe ponteiros válidos para os descritores e tamanho; os
+    // dois argumentos opcionais para nome e configuração da linha são nulos.
+    let ret = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            &size,
+        )
+    };
+    assert_eq!(ret, 0, "{}", io::Error::last_os_error());
+    // SAFETY: openpty transferiu a posse de dois descritores distintos.
+    let (mut pty, tty) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+    // SAFETY: o gancho no filho só chama syscalls antes de exec.
+    let mut child = unsafe {
+        base_command(dir.path(), &empty_config(&dir))
+            .env("MARITACA_API_KEY", "chave-de-teste")
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env("TERM", "xterm")
+            .env("NO_COLOR", "1")
+            .env_remove("NINHO_PLAIN")
+            .args(["--base-url", &server.base_url()])
+            .stdin(Stdio::from(tty.try_clone().unwrap()))
+            .stdout(Stdio::from(tty.try_clone().unwrap()))
+            .stderr(Stdio::from(tty))
+            .pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            })
+            .spawn()
+            .unwrap()
+    };
+
+    let mut output = Vec::new();
+    let interaction = (|| -> io::Result<()> {
+        // A PTY só envia as teclas do usuário; nunca devolve um relatório de cursor.
+        expect(&mut pty, &mut output, b"Digite uma tarefa")?;
+        pty.write_all(b"Responda\r")?;
+        expect(&mut pty, &mut output, b"\x1b[2J")?;
+        // O diff do terminal pode mover o cursor em vez de escrever espaços.
+        expect(&mut pty, &mut output, b"RespostaSimulada.")?;
+        pty.write_all(b"\x04")?;
+        expect(&mut pty, &mut output, "Sessão encerrada".as_bytes())?;
+        Ok(())
+    })();
+    if interaction.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().unwrap();
+    let transcript = String::from_utf8_lossy(&output);
+    assert!(!transcript.contains("\x1b[6n"), "a TUI consultou o cursor");
+    assert!(interaction.is_ok(), "{interaction:?}: {transcript:?}");
+    assert!(status.success(), "{status}: {transcript:?}");
+    assert!(transcript.contains("\x1b[?1049l"), "{transcript:?}");
+    assert_eq!(server.captured().len(), 1);
+}
+
 fn function_call_item(call_id: &str, name: &str, args: &Value) -> Value {
     json!({
         "type": "function_call",
