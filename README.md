@@ -204,6 +204,8 @@ Precedência: padrões < arquivo < variáveis de ambiente < flags da linha de co
 
 ## Desenvolvimento
 
+Para preparar o ambiente e abrir seu primeiro PR, leia o [guia de contribuição](CONTRIBUTING.md). Para relatar uma falha em particular, siga a [política de segurança](SECURITY.md).
+
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
@@ -243,6 +245,10 @@ Estrutura:
 - Não há compactação automática de histórico: conversas muito longas podem se aproximar do limite de contexto do modelo (`/limpar` zera a sessão).
 - O custo é estimado com os preços de tabela padrão; promoções de horário, Flex e Batch não são consideradas.
 - Ainda não há ferramentas nativas da Maritaca (busca na web, execução de código no servidor etc.).
+
+## Privacidade e suporte
+
+Para informações sobre o envio à API e os arquivos locais, veja [Privacidade](PRIVACIDADE.md). Se algo não funcionar, consulte [Solução de problemas](docs/solucao-de-problemas.md).
 
 ## Licença
 
