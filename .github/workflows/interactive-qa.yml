@@ -34,7 +34,7 @@ jobs:
       - name: Preparar o teste interativo
         run: |
           python3 -m venv "$RUNNER_TEMP/qa-env"
-          "$RUNNER_TEMP/qa-env/bin/pip" install pexpect==4.9.0
+          "$RUNNER_TEMP/qa-env/bin/pip" install pexpect==4.9.0 pyte==0.8.2
           cargo test --locked --test cli --no-run
       - name: Exercitar o CLI em pseudo-terminal
         env:
@@ -42,7 +42,9 @@ jobs:
         run: |
           "$RUNNER_TEMP/qa-env/bin/python" - <<'PY'
           import sys
+          import time
           import pexpect
+          import pyte
 
           with pexpect.spawn(
               "cargo",
@@ -50,15 +52,32 @@ jobs:
               encoding="utf-8", timeout=15, dimensions=(32, 120),
           ) as terminal:
               terminal.logfile_read = sys.stdout
-              terminal.expect_exact("\x1b[?1049h")
-              terminal.expect_exact("Enter envia")
+              screen = pyte.Screen(120, 32)
+              # Crossterm consulta a posição do cursor durante o desenho.
+              screen.write_process_input = terminal.send
+              stream = pyte.Stream(screen)
+              recebido = ""
+
+              def aguardar(texto, bruto=False):
+                  global recebido
+                  limite = time.monotonic() + 15
+                  while texto not in (recebido if bruto else "\n".join(screen.display)):
+                      falta = limite - time.monotonic()
+                      if falta <= 0:
+                          raise RuntimeError(f"Terminal não exibiu: {texto!r}")
+                      trecho = terminal.read_nonblocking(size=4096, timeout=falta)
+                      recebido += trecho
+                      stream.feed(trecho)
+
+              aguardar("\x1b[?1049h", bruto=True)
+              aguardar("Enter envia")
               terminal.send("/ajuda\r")
-              terminal.expect_exact("mostra os modelos disponíveis")
+              aguardar("mostra os modelos disponíveis")
               terminal.send("Responda em uma linha\r")
-              terminal.expect_exact("Resposta simulada do ninho.")
+              aguardar("Resposta simulada do ninho.")
               terminal.send("/sair\r")
-              terminal.expect_exact("\x1b[?1049l")
-              terminal.expect_exact("1 passed")
+              aguardar("\x1b[?1049l", bruto=True)
+              aguardar("1 passed", bruto=True)
               terminal.expect(pexpect.EOF)
           if terminal.exitstatus != 0:
               raise SystemExit(1)
