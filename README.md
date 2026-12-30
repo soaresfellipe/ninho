@@ -21,11 +21,37 @@ Permitir? [s] sim · [n] não · [a] sempre nesta sessão › s
 
 ## Requisitos
 
-- Rust 1.88 ou mais recente (edição 2024) para compilar.
+- Rust 1.88 ou mais recente (edição 2024) só para compilar.
 - Uma chave da API da Maritaca AI: crie em <https://plataforma.maritaca.ai/chaves-de-api>.
 - Windows 10/11 com PowerShell (preferência por `pwsh` 7; usa `powershell` 5.1 se não houver), ou Linux/macOS com `sh`.
 
 ## Instalação
+
+### 1. Instalar sem compilar, com o script
+
+No Windows x64, abra o PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/soaresfellipe/ninho/main/install.ps1 | iex
+```
+
+O script instala em `%LOCALAPPDATA%\ninho\bin` e adiciona a pasta ao PATH do usuário. Não precisa de administrador. O executável não é assinado; o SmartScreen pode mostrar um aviso ao abri-lo.
+
+No Linux x64 (glibc 2.35 ou mais recente, como Ubuntu 22.04) e no macOS Intel ou Apple Silicon, com `curl` e `unzip`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/soaresfellipe/ninho/main/install.sh | sh
+```
+
+O script instala em `~/.local/bin`. Se necessário, acrescente `export PATH="$HOME/.local/bin:$PATH"` ao arquivo de inicialização do seu shell.
+
+Os dois scripts baixam a versão pública mais recente e verificam o SHA-256 antes de instalar. Para escolher outra versão publicada, salve o script e execute `.\install.ps1 -Version v0.2.0` no PowerShell ou `sh install.sh v0.2.0` no Linux/macOS.
+
+### 2. Baixar o binário manualmente
+
+Em [GitHub Releases](https://github.com/soaresfellipe/ninho/releases), escolha o ZIP do seu sistema e arquitetura. Compare o SHA-256 do ZIP com a linha correspondente em `SHA256SUMS` (`Get-FileHash` no PowerShell, `sha256sum` no Linux ou `shasum -a 256` no macOS). Extraia o executável para uma pasta no PATH. No Linux/macOS, se necessário, rode `chmod +x ninho`.
+
+### 3. Compilar com o Cargo
 
 ```bash
 cargo install --git https://github.com/soaresfellipe/ninho
@@ -38,6 +64,18 @@ git clone https://github.com/soaresfellipe/ninho
 cd ninho
 cargo install --path .
 ```
+
+## Atualização
+
+Para quem instalou pelo script ou baixou o binário manualmente:
+
+```sh
+ninho atualizar
+```
+
+O comando consulta a última versão pública, verifica o SHA-256 do ZIP e substitui o executável somente se houver uma versão mais nova. No Windows ele mantém o binário anterior como `ninho.exe.old`, que pode ser apagado depois que o atualizador sair. Não precisa de chave da Maritaca.
+
+Para uma instalação feita pelo Cargo, use `cargo install --force --git https://github.com/soaresfellipe/ninho` ou, no clone atualizado, `cargo install --force --path .`.
 
 ## Configuração da chave
 

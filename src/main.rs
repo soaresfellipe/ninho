@@ -2,7 +2,7 @@ use std::io::{BufRead, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use rustyline::error::ReadlineError;
 
 use ninho::agent::{Agent, AgentConfig};
@@ -11,6 +11,8 @@ use ninho::config::{self, Config, ConfigOverrides, ReasoningEffort};
 use ninho::sanitize::sanitize_terminal;
 use ninho::ui::TerminalUi;
 use ninho::usage::{format_brl, format_int};
+
+mod update;
 
 const HELP_TEXT: &str = "\
 Comandos:
@@ -45,11 +47,15 @@ Preços (R$ por 1M de tokens, entrada/saída):
 #[command(
     name = "ninho",
     version,
+    args_conflicts_with_subcommands = true,
     about = "Agente de código no terminal para os modelos da Maritaca AI",
     long_about = "ninho é um agente de código de terminal que usa os modelos da Maritaca AI \
                   (S5, S5-nano, S5-br-sp e Sabiá 4) para ler, editar e executar comandos no seu projeto."
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<CliCommand>,
+
     /// Tarefa para executar e sair (modo não interativo)
     #[arg(short = 'p', long = "prompt", value_name = "TAREFA")]
     prompt: Option<String>,
@@ -79,8 +85,29 @@ struct Cli {
     base_url: Option<String>,
 }
 
+#[derive(Subcommand, Debug)]
+enum CliCommand {
+    /// Atualiza o ninho para a versão mais recente do GitHub Releases
+    Atualizar,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if matches!(cli.command, Some(CliCommand::Atualizar)) {
+        return match update::run() {
+            Ok(message) => {
+                println!("{message}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!(
+                    "erro ao atualizar: {}",
+                    sanitize_terminal(&error.to_string())
+                );
+                ExitCode::FAILURE
+            }
+        };
+    }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let env = |key: &str| std::env::var(key).ok();
 
