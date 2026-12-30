@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -22,6 +23,8 @@ use crate::tools::{
 use crate::usage::{TokenUsage, pricing_for};
 
 pub const DEFAULT_MAX_ITERATIONS: usize = 60;
+
+const PERSISTENCE_NOTICE: &str = "Aviso: não foi possível salvar a sessão (falha de disco ou de permissão). A conversa continua, mas sem persistência; os turnos anteriores podem ficar fora do arquivo.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalDecision {
