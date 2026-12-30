@@ -604,6 +604,9 @@ mod tests {
         request_starts: usize,
         step_ends: usize,
         incomplete: usize,
+        cancel: CancelToken,
+        cancel_after_step: bool,
+        cancel_after_tool: bool,
     }
 
     impl TestUi {
@@ -621,7 +624,7 @@ mod tests {
         }
         fn on_request_start(&mut self) -> CancelToken {
             self.request_starts += 1;
-            CancelToken::new()
+            self.cancel.clone()
         }
         fn on_text_delta(&mut self, text: &str) {
             self.text.push_str(text);
@@ -631,6 +634,9 @@ mod tests {
         }
         fn on_step_end(&mut self) {
             self.step_ends += 1;
+            if self.cancel_after_step {
+                self.cancel.cancel();
+            }
         }
         fn on_tool_call(&mut self, description: &str) {
             self.tool_calls.push(description.to_string());
@@ -638,6 +644,9 @@ mod tests {
         fn on_tool_result(&mut self, name: &str, outcome: &ToolOutcome) {
             self.tool_results
                 .push((name.to_string(), outcome.success, outcome.content.clone()));
+            if self.cancel_after_tool {
+                self.cancel.cancel();
+            }
         }
         fn approve(&mut self, name: &str, description: &str, preview: &str) -> ApprovalDecision {
             self.approval_requests.push((
@@ -654,6 +663,59 @@ mod tests {
         fn on_incomplete(&mut self) {
             self.incomplete += 1;
         }
+    }
+
+    #[test]
+    fn esc_descarta_ferramentas_pendentes_mesmo_em_modo_auto() {
+        for cancel_after_step in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let completion = call_completion(
+                vec![
+                    ("call_1", "write", r#"{"path":"primeiro.txt","content":"1"}"#),
+                    ("call_2", "write", r#"{"path":"segundo.txt","content":"2"}"#),
+                ],
+                false,
+            );
+            let mut config = agent_config(dir.path());
+            config.auto_approve = true;
+            let client = ScriptedClient::new(vec![Ok(completion)]);
+            let mut agent = Agent::new(Box::new(client), config);
+            // on_step_end ocorre depois do Done e antes de o agente despachar ferramentas.
+            let mut ui = TestUi {
+                cancel_after_step,
+                cancel_after_tool: !cancel_after_step,
+                ..Default::default()
+            };
+            let result = agent.run_turn("grave dois arquivos", &mut ui);
+
+            assert_eq!(dir.path().join("primeiro.txt").exists(), !cancel_after_step);
+            assert!(!dir.path().join("segundo.txt").exists());
+            assert!(matches!(result, Err(AgentError::Cancelled)), "{result:?}");
+            assert_eq!(ui.tool_calls.len(), usize::from(!cancel_after_step));
+            assert_eq!(ui.request_starts, 1);
+            assert!(agent.history().is_empty());
+            assert_eq!(agent.stats().requests, 1);
+            assert_eq!(agent.stats().usage.input_tokens, 100);
+            assert!(agent.stats().cost_known);
+        }
+    }
+
+    #[test]
+    fn esc_no_done_sem_ferramentas_preserva_resposta_final() {
+        let dir = tempfile::tempdir().unwrap();
+        let completion = message_completion("Pronto.", 100, 50);
+        let mut agent = Agent::new(
+            Box::new(ScriptedClient::new(vec![Ok(completion)])),
+            agent_config(dir.path()),
+        );
+        let mut ui = TestUi {
+            cancel_after_step: true,
+            ..Default::default()
+        };
+        let result = agent.run_turn("responda", &mut ui).unwrap();
+        assert_eq!(result.text, "Pronto.");
+        assert_eq!(result.usage.input_tokens, 100);
+        assert_eq!(agent.history().len(), 2);
     }
 
     #[test]
