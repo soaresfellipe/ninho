@@ -4,7 +4,9 @@ use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use reqwest::Url;
 use reqwest::blocking::Client;
+use reqwest::redirect::Policy;
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -14,6 +16,13 @@ use zip::ZipArchive;
 const LATEST: &str = "https://api.github.com/repos/soaresfellipe/ninho/releases/latest";
 const DOWNLOADS: &str = "https://github.com/soaresfellipe/ninho/releases/download";
 const BINARY: &str = if cfg!(windows) { "ninho.exe" } else { "ninho" };
+/// Origens confiáveis: HTTPS e um destes hosts em cada salto de redirecionamento.
+const ORIGENS: &[&str] = &[
+    "https://github.com",
+    "https://api.github.com",
+    "https://objects.githubusercontent.com",
+    "https://release-assets.githubusercontent.com",
+];
 const CARGO_ADVICE: &str = "Este ninho foi instalado pelo Cargo. Atualize com \
     `cargo install --force --git https://github.com/soaresfellipe/ninho` \
     ou, no clone atualizado, `cargo install --force --path .`.";
@@ -32,8 +41,16 @@ pub fn run() -> Result<String> {
     let client = Client::builder()
         .user_agent(concat!("ninho/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(120))
+        .redirect(Policy::none())
         .build()?;
-    update(&client, &exe, env!("CARGO_PKG_VERSION"), LATEST, DOWNLOADS)
+    update(
+        &client,
+        &exe,
+        env!("CARGO_PKG_VERSION"),
+        LATEST,
+        DOWNLOADS,
+        ORIGENS,
+    )
 }
 
 fn is_cargo_install(exe: &Path) -> bool {
@@ -85,15 +102,42 @@ fn release_target() -> Result<&'static str> {
     }
 }
 
+/// Segue redirecionamentos manualmente (no máximo cinco requisições),
+/// provando a origem da lista em cada salto, antes de fazer a requisição.
+fn seguir(client: &Client, url: &str, origens: &[&str]) -> Result<reqwest::blocking::Response> {
+    let mut url = Url::parse(url)?;
+    for _ in 0..5 {
+        let origem = match (url.scheme(), url.host_str()) {
+            (esquema, Some(host)) => format!("{esquema}://{host}"),
+            _ => return Err(format!("origem não confiável: {url}").into()),
+        };
+        if !origens.contains(&origem.as_str()) {
+            return Err(format!("origem não confiável: {url}").into());
+        }
+        let response = client.get(url.clone()).send()?;
+        if !response.status().is_redirection() {
+            return Ok(response);
+        }
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|valor| valor.to_str().ok())
+            .ok_or("redirecionamento sem cabeçalho Location")?;
+        url = url.join(location)?;
+    }
+    Err("excesso de redirecionamentos".into())
+}
+
 fn update(
     client: &Client,
     exe: &Path,
     current: &str,
     latest: &str,
     downloads: &str,
+    origens: &[&str],
 ) -> Result<String> {
     let target = release_target()?;
-    let response = client.get(latest).send()?;
+    let response = seguir(client, latest, origens)?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Err("nenhuma versão pública encontrada no GitHub Releases".into());
     }
@@ -109,15 +153,11 @@ fn update(
 
     let asset = format!("ninho-{target}.zip");
     let base = format!("{downloads}/{}", release.tag_name);
-    let sums = client
-        .get(format!("{base}/SHA256SUMS"))
-        .send()?
+    let sums = seguir(client, &format!("{base}/SHA256SUMS"), origens)?
         .error_for_status()?
         .text()?;
     let expected = checksum(&sums, &asset)?;
-    let archive = client
-        .get(format!("{base}/{asset}"))
-        .send()?
+    let archive = seguir(client, &format!("{base}/{asset}"), origens)?
         .error_for_status()?
         .bytes()?;
     if !sha256(&archive).eq_ignore_ascii_case(expected) {
@@ -198,11 +238,16 @@ mod tests {
     use tempfile::tempdir;
     use tiny_http::{Response, Server};
 
+    // Origem de teste: http://127.0.0.1 em qualquer porta (o servidor local).
+    const LOCAL: &[&str] = &["http://127.0.0.1"];
+
     fn mocked_update(
         current: &str,
         tag: &str,
         valid_checksum: bool,
         requests: usize,
+        origens: &[&str],
+        redirect: Option<String>,
         exe: &Path,
     ) -> (Result<String>, Vec<String>) {
         let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -227,7 +272,23 @@ mod tests {
                 };
                 let path = request.url().to_owned();
                 let response = match path.as_str() {
+                    "/latest" if redirect.is_some() => {
+                        let mut response = Response::from_data(Vec::new()).with_status_code(302);
+                        response.add_header(
+                            tiny_http::Header::from_bytes(
+                                &b"Location"[..],
+                                redirect.as_ref().unwrap().as_bytes(),
+                            )
+                            .unwrap(),
+                        );
+                        response
+                    }
                     "/latest" => Response::from_data(
+                        serde_json::json!({ "tag_name": tag })
+                            .to_string()
+                            .into_bytes(),
+                    ),
+                    "/v0.2.0/latest-redirected" => Response::from_data(
                         serde_json::json!({ "tag_name": tag })
                             .to_string()
                             .into_bytes(),
@@ -250,7 +311,14 @@ mod tests {
             .timeout(Duration::from_secs(3))
             .build()
             .unwrap();
-        let result = update(&client, exe, current, &format!("{base}/latest"), &base);
+        let result = update(
+            &client,
+            exe,
+            current,
+            &format!("{base}/latest"),
+            &base,
+            origens,
+        );
         (result, worker.join().unwrap())
     }
 
@@ -259,7 +327,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let exe = dir.path().join("executable");
         fs::write(&exe, b"binario antigo").unwrap();
-        let (result, paths) = mocked_update("0.9.0", "v0.10.0", true, 3, &exe);
+        let (result, paths) = mocked_update("0.9.0", "v0.10.0", true, 3, LOCAL, None, &exe);
         assert!(result.unwrap().contains("v0.9.0 → v0.10.0"));
         assert_eq!(paths.len(), 3);
         assert_eq!(fs::read(&exe).unwrap(), b"binario novo");
@@ -278,7 +346,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let exe = dir.path().join("executable");
         fs::write(&exe, b"binario antigo").unwrap();
-        let (result, _) = mocked_update("0.1.0", "v0.2.0", false, 3, &exe);
+        let (result, _) = mocked_update("0.1.0", "v0.2.0", false, 3, LOCAL, None, &exe);
         assert!(result.unwrap_err().to_string().contains("não confere"));
         assert_eq!(fs::read(&exe).unwrap(), b"binario antigo");
     }
@@ -286,10 +354,72 @@ mod tests {
     #[test]
     fn does_not_download_same_or_older_versions() {
         for current in ["0.2.0", "0.3.0", "0.2.0+local"] {
-            let (result, paths) = mocked_update(current, "v0.2.0", true, 1, Path::new("unused"));
+            let (result, paths) =
+                mocked_update(current, "v0.2.0", true, 1, LOCAL, None, Path::new("unused"));
             assert!(result.unwrap().contains("já está atualizado"));
             assert_eq!(paths, ["/latest"]);
         }
+    }
+
+    #[test]
+    fn follows_redirect_to_an_allowed_origin() {
+        let dir = tempdir().unwrap();
+        let exe = dir.path().join("executable");
+        fs::write(&exe, b"binario antigo").unwrap();
+        let (result, paths) = mocked_update(
+            "0.9.0",
+            "v0.10.0",
+            true,
+            4,
+            LOCAL,
+            Some("/v0.2.0/latest-redirected".into()),
+            &exe,
+        );
+        assert!(result.unwrap().contains("v0.9.0 → v0.10.0"));
+        assert_eq!(paths[0], "/latest");
+        assert_eq!(paths[1], "/v0.2.0/latest-redirected");
+        assert_eq!(paths.len(), 4);
+        assert_eq!(fs::read(&exe).unwrap(), b"binario novo");
+    }
+
+    #[test]
+    fn refuses_redirect_to_untrusted_origin_before_requesting_it() {
+        let dir = tempdir().unwrap();
+        let exe = dir.path().join("executable");
+        fs::write(&exe, b"binario antigo").unwrap();
+        let (result, paths) = mocked_update(
+            "0.1.0",
+            "v0.2.0",
+            true,
+            1,
+            LOCAL,
+            Some("https://evil.invalid/x".into()),
+            &exe,
+        );
+        assert!(result.unwrap_err().to_string().contains("não confiável"));
+        assert_eq!(paths, ["/latest"]);
+        assert_eq!(fs::read(&exe).unwrap(), b"binario antigo");
+    }
+
+    #[test]
+    fn refuses_plain_http_origin_outside_the_allowlist() {
+        let dir = tempdir().unwrap();
+        let exe = dir.path().join("executable");
+        fs::write(&exe, b"binario antigo").unwrap();
+        // Só https://github.com é permitido: o primeiro salto (http local) é
+        // recusado antes de qualquer requisição.
+        let (result, paths) = mocked_update(
+            "0.1.0",
+            "v0.2.0",
+            true,
+            0,
+            &["https://github.com"],
+            None,
+            &exe,
+        );
+        assert!(result.unwrap_err().to_string().contains("não confiável"));
+        assert_eq!(paths, Vec::<String>::new());
+        assert_eq!(fs::read(&exe).unwrap(), b"binario antigo");
     }
 
     #[test]

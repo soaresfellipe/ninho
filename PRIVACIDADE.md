@@ -13,6 +13,12 @@ A interface interativa em tela cheia mantém o histórico de entrada nestes cami
 
 `NINHO_CONFIG` só altera a localização do TOML, não a do histórico. O ninho não criptografa esse arquivo. Para apagá-lo, feche o CLI e exclua apenas `history.txt`. Isso não apaga o TOML nem outros dados locais.
 
+## Diagnóstico local opcional
+
+Quando você fornece `--log ARQUIVO` ou `NINHO_LOG`, o ninho cria um arquivo local JSONL. Ele grava horário e categorias de eventos predefinidas, sem chaves, prompts, trechos de arquivos, URLs ou mensagens originais do servidor. O arquivo não é enviado a lugar algum e pode ser excluído depois da análise.
+
+Use uma pasta privada fora do repositório. No Unix, o ninho solicita permissões `0600`; no Windows, o arquivo herda as permissões da pasta, então evite pastas compartilhadas. Cada arquivo tem limite de 1 MiB e permanece no disco até você excluí-lo.
+
 ## Antes de compartilhar informações
 
 Antes de usar o ninho em um projeto com dados pessoais ou segredos, verifique o que a sua organização pode enviar ao provedor. Revise as prévias de ferramentas, evite `--auto` quando não puder revisar os efeitos e use dados sintéticos ao compartilhar logs, capturas ou exemplos. A confirmação de acesso a arquivos fora do projeto não é um filtro de dados: conteúdo dentro do projeto também pode chegar ao modelo.

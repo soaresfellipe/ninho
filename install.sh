@@ -6,6 +6,40 @@ fail() {
     exit 1
 }
 
+# Origens confiáveis: HTTPS e um destes hosts em cada salto do baixar().
+confiavel() {
+    case "$1" in
+        https://github.com/*|https://api.github.com/*|https://objects.githubusercontent.com/*|https://release-assets.githubusercontent.com/*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# baixar URL DESTINO: segue no máximo cinco redirecionamentos, provando a
+# origem confiável em cada salto antes da requisição seguinte.
+baixar() {
+    url=$1
+    destino=$2
+    salto=0
+    while :; do
+        salto=$((salto + 1))
+        [ "$salto" -le 5 ] || fail 'Excesso de redirecionamentos.'
+        confiavel "$url" || fail "Origem não confiável: $url"
+        cabecalho=$(mktemp)
+        codigo=$(curl -sS -o "$destino" -D "$cabecalho" -w '%{http_code}' "$url") ||
+            { rm -f "$cabecalho"; return 1; }
+        case "$codigo" in
+            2*) rm -f "$cabecalho"; return 0 ;;
+            301|302|303|307|308)
+                location=$(awk 'tolower($1) == "location:" { sub(/\r$/, "", $2); print $2 }' "$cabecalho" | tail -n 1)
+                rm -f "$cabecalho"
+                [ -n "$location" ] || fail 'Redirecionamento sem cabeçalho Location.'
+                url=$location
+                ;;
+            *) rm -f "$cabecalho"; return 1 ;;
+        esac
+    done
+}
+
 case "$(uname -s)/$(uname -m)" in
     Linux/x86_64)   target=x86_64-unknown-linux-gnu ;;
     Darwin/x86_64)  target=x86_64-apple-darwin ;;
@@ -16,11 +50,12 @@ esac
 repo=https://github.com/soaresfellipe/ninho
 [ "$#" -le 1 ] || fail 'Uso: sh install.sh [vX.Y.Z]'
 if [ "$#" -eq 0 ]; then
-    latest=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$repo/releases/latest")
-    case "$latest" in
-        "$repo/releases/tag/"*) tag=${latest##*/} ;;
-        *) fail 'Nenhuma versão pública encontrada no GitHub Releases.' ;;
-    esac
+    corpo=$(mktemp)
+    baixar "https://api.github.com/repos/soaresfellipe/ninho/releases/latest" "$corpo" ||
+        fail 'Nenhuma versão pública encontrada no GitHub Releases.'
+    tag=$(grep -o '"tag_name": *"[^"]*"' "$corpo" | head -n 1 | sed 's/.*: *"//;s/"$//')
+    rm -f "$corpo"
+    [ -n "$tag" ] || fail 'Nenhuma versão pública encontrada no GitHub Releases.'
 else
     case "$1" in
         v*) tag=$1 ;;
@@ -40,7 +75,7 @@ trap 'rm -rf "$stage"' EXIT
 trap 'exit 1' HUP INT TERM
 asset=ninho-$target.zip
 base=$repo/releases/download/$tag
-curl -fsSL "$base/SHA256SUMS" -o "$stage/SHA256SUMS"
+baixar "$base/SHA256SUMS" "$stage/SHA256SUMS" || fail "Falha ao baixar o SHA256SUMS de $tag."
 expected=$(awk -v asset="$asset" '
     NF == 2 && ($2 == asset || $2 == "*" asset) { hash = $1; count++ }
     END { if (count == 1) print hash }
@@ -50,7 +85,7 @@ case "$expected" in
 esac
 [ "${#expected}" -eq 64 ] || fail 'SHA256SUMS não contém um checksum único e válido para este binário.'
 
-curl -fsSL "$base/$asset" -o "$stage/$asset"
+baixar "$base/$asset" "$stage/$asset" || fail "Falha ao baixar $asset de $tag."
 if command -v sha256sum >/dev/null 2>&1; then
     actual=$(sha256sum < "$stage/$asset")
 else

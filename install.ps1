@@ -5,6 +5,43 @@ param(
 
 & {
     $ErrorActionPreference = 'Stop'
+
+    # Origens confiáveis: HTTPS e um destes hosts em cada salto de Get-DoGitHub.
+    $hostsConfiaveis = @(
+        'github.com', 'api.github.com', 'objects.githubusercontent.com',
+        'release-assets.githubusercontent.com'
+    )
+
+    # Baixa seguindo no máximo cinco redirecionamentos, provando a origem
+    # confiável em cada salto antes da requisição seguinte.
+    function Get-DoGitHub {
+        param([string]$Uri, [string]$OutFile)
+        $url = [Uri]$Uri
+        foreach ($salto in 1..5) {
+            if ($url.Scheme -ne 'https' -or $hostsConfiaveis -notcontains $url.Host) {
+                throw "Origem não confiável: $url"
+            }
+            $resposta = Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $OutFile `
+                -MaximumRedirection 0 -SkipHttpErrorCheck
+            $codigo = [int]$resposta.StatusCode
+            if ($codigo -ge 300 -and $codigo -le 399) {
+                if ($salto -eq 5) { throw 'Excesso de redirecionamentos.' }
+                $location = $resposta.Headers.Location
+                if (-not $location) { $location = $resposta.Headers['Location'] }
+                if (-not $location) { throw 'Redirecionamento sem cabeçalho Location.' }
+                $url = if ($location -is [Uri] -and $location.IsAbsoluteUri) {
+                    $location
+                } else {
+                    [Uri]::new($url, [string]$location)
+                }
+                continue
+            }
+            if ($codigo -lt 200 -or $codigo -gt 299) {
+                throw "Resposta inesperada do GitHub (HTTP $codigo)."
+            }
+            return
+        }
+    }
     $architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
     if ($env:OS -ne 'Windows_NT' -or $architecture -ne 'X64') {
         throw 'O instalador do ninho suporta apenas Windows x64.'
@@ -13,8 +50,14 @@ param(
     $repository = 'soaresfellipe/ninho'
     $tag = $Version
     if (-not $tag) {
-        $release = Invoke-WebRequest -UseBasicParsing -Uri "https://api.github.com/repos/$repository/releases/latest"
-        $tag = ($release.Content | ConvertFrom-Json).tag_name
+        $corpo = New-TemporaryFile
+        try {
+            Get-DoGitHub -Uri "https://api.github.com/repos/$repository/releases/latest" -OutFile $corpo
+            $tag = (Get-Content -LiteralPath $corpo -Raw | ConvertFrom-Json).tag_name
+        } finally {
+            Remove-Item -LiteralPath $corpo -ErrorAction SilentlyContinue
+        }
+        if (-not $tag) { throw 'Nenhuma versão pública encontrada no GitHub Releases.' }
     } elseif (-not $tag.StartsWith('v')) {
         $tag = "v$tag"
     }
@@ -30,7 +73,7 @@ param(
     try {
         $archive = Join-Path $stage $asset
         $sums = Join-Path $stage 'SHA256SUMS'
-        Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile $sums
+        Get-DoGitHub -Uri "$base/SHA256SUMS" -OutFile $sums
         $hashes = @(Get-Content -LiteralPath $sums | ForEach-Object {
             $hash, $name = $_ -split '\s+', 2
             if ($name -and $name.TrimStart().TrimStart('*') -ceq $asset) { $hash }
@@ -38,7 +81,7 @@ param(
         if ($hashes.Count -ne 1 -or $hashes[0] -notmatch '\A[0-9a-f]{64}\z') {
             throw 'SHA256SUMS não contém um checksum único e válido para este binário.'
         }
-        Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset" -OutFile $archive
+        Get-DoGitHub -Uri "$base/$asset" -OutFile $archive
         if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $hashes[0]) {
             throw "Checksum SHA-256 não confere para $asset."
         }

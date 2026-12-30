@@ -334,7 +334,9 @@ fn event_loop(
         let now_dialog = app.dialog_open();
         if now_dialog != dialog_open || std::mem::take(&mut force_clear) {
             dialog_open = now_dialog;
-            terminal.clear()?;
+            // Em tela cheia, resize limpa e invalida o buffer sem o relatório
+            // de posição do cursor exigido por Terminal::clear.
+            terminal.resize(terminal.size()?.into())?;
         }
         terminal.draw(|frame| app.render(frame))?;
         if app.should_quit() {

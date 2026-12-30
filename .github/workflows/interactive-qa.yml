@@ -1,0 +1,65 @@
+name: QA interativo
+
+on:
+  pull_request:
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/agent.rs'
+      - 'src/client.rs'
+      - 'src/main.rs'
+      - 'src/app.rs'
+      - 'src/commands.rs'
+      - 'src/complete.rs'
+      - 'src/input.rs'
+      - 'src/tui.rs'
+      - 'src/transcript.rs'
+      - 'src/ui.rs'
+      - 'tests/cli.rs'
+      - '.github/workflows/interactive-qa.yml'
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  terminal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Preparar o teste interativo
+        run: |
+          python3 -m venv "$RUNNER_TEMP/qa-env"
+          "$RUNNER_TEMP/qa-env/bin/pip" install pexpect==4.9.0
+          cargo test --locked --test cli --no-run
+      - name: Exercitar o CLI em pseudo-terminal
+        env:
+          TERM: xterm-256color
+        run: |
+          "$RUNNER_TEMP/qa-env/bin/python" - <<'PY'
+          import sys
+          import pexpect
+
+          with pexpect.spawn(
+              "cargo",
+              ["test", "--locked", "--test", "cli", "qa_interativo", "--", "--ignored", "--nocapture"],
+              encoding="utf-8", timeout=15, dimensions=(32, 120),
+          ) as terminal:
+              terminal.logfile_read = sys.stdout
+              terminal.expect_exact("\x1b[?1049h")
+              terminal.expect_exact("Digite uma tarefa")
+              terminal.send("/ajuda\r")
+              terminal.expect_exact("Teclado:")
+              terminal.send("Responda\r")
+              terminal.expect_exact("RespostaSimulada.")
+              terminal.send("/sair\r")
+              terminal.expect_exact("\x1b[?1049l")
+              terminal.expect_exact("1 passed")
+              terminal.expect(pexpect.EOF)
+          if terminal.exitstatus != 0:
+              raise SystemExit(1)
+          PY
