@@ -113,6 +113,9 @@ Sem `--auto`, ferramentas que alteram arquivos, rodam comandos ou acessam caminh
 | `--show-reasoning` | Mostra o raciocínio (resumo no S5; texto puro no S5-nano) |
 | `--max-output-tokens <N>` | Limite de tokens de saída por resposta |
 | `--base-url <URL>` | URL base da API (padrão: `https://chat.maritaca.ai/api`) |
+| `--log <ARQUIVO>` | Grava diagnóstico local JSONL; não sobrescreve um arquivo existente |
+
+Use `ninho relatar-erro --log <ARQUIVO>` para ler um diagnóstico e gerar um rascunho, sem publicar nada. Veja o [guia de diagnóstico](docs/solucao-de-problemas.md#gerar-um-rascunho-de-relato).
 
 As sessões são salvas localmente a cada etapa da conversa, inclusive no modo `-p`. Ao retomar no modo interativo, o ninho mostra as mensagens anteriores e restaura o custo acumulado. `ninho sessoes --limpar` remove as sessões inativas há mais de 30 dias, de todas as pastas; não há exclusão automática. Veja onde os dados ficam na seção [Sessões salvas](PRIVACIDADE.md#sessões-salvas).
 
@@ -196,6 +199,7 @@ Variáveis de ambiente:
 | `NINHO_SHELL_TIMEOUT_SECS` | `shell_timeout_secs` |
 | `NINHO_BASE_URL` | `base_url` |
 | `NINHO_CONFIG` | Caminho do arquivo de configuração |
+| `NINHO_LOG` | Caminho do log opcional, quando `--log` não é usado (não é uma chave TOML) |
 
 Precedência: padrões < arquivo < variáveis de ambiente < flags da linha de comando.
 
