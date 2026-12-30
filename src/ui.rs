@@ -463,6 +463,10 @@ impl Ui for TerminalUi {
         );
         self.write_status_line(&msg);
     }
+
+    fn on_notice(&mut self, message: &str) {
+        self.info(message);
+    }
 }
 
 /// Primeiras linhas do resultado de uma ferramenta para exibir no terminal.

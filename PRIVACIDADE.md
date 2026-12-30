@@ -13,6 +13,17 @@ A interface interativa em tela cheia mantém o histórico de entrada nestes cami
 
 `NINHO_CONFIG` só altera a localização do TOML, não a do histórico. O ninho não criptografa esse arquivo. Para apagá-lo, feche o CLI e exclua apenas `history.txt`. Isso não apaga o TOML nem outros dados locais.
 
+## Sessões salvas
+
+O ninho salva sessões em arquivos JSONL locais, separados pela pasta em que o ninho foi aberto:
+
+- Windows: `%APPDATA%\ninho\sessoes`.
+- Linux e macOS: `$XDG_CONFIG_HOME/ninho/sessoes` ou, sem essa variável, `~/.config/ninho/sessoes`.
+
+Os arquivos podem conter mensagens, trechos de arquivos, resultados de ferramentas, raciocínio devolvido pelo modelo e estatísticas de uso. O ninho não criptografa esses arquivos. A chave da API não é gravada. Ao retomar, a API recebe o contexto necessário, como numa sessão sem interrupção. A Maritaca só aceita o raciocínio criptografado do S5 na mesma conta; se rejeitá-lo, o ninho avisa e reenvia a conversa sem o raciocínio salvo.
+
+`/nova` e `/limpar` não apagam a sessão anterior. `ninho sessoes --limpar` apaga sessões inativas há mais de 30 dias. Para remover uma sessão mais recente, feche o ninho e exclua o arquivo JSONL correspondente. Isso não apaga `history.txt`, nem altera a retenção do provedor.
+
 ## Diagnóstico local opcional
 
 Quando você fornece `--log ARQUIVO` ou `NINHO_LOG`, o ninho cria um arquivo local JSONL. Ele grava horário e categorias de eventos predefinidas, sem chaves, prompts, trechos de arquivos, URLs ou mensagens originais do servidor. O arquivo não é enviado a lugar algum e pode ser excluído depois da análise.

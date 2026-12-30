@@ -22,6 +22,7 @@ use crate::commands::{MessageLevel, execute_command};
 use crate::complete::{self, MenuItem, MenuState, TriggerKind};
 use crate::input::InputState;
 use crate::sanitize::sanitize_terminal;
+use crate::sessions::conversation_messages;
 use crate::textutil::{spans_of, spans_width, truncate_spans};
 use crate::theme::{Glyphs, Palette};
 use crate::tools::{ToolCallInfo, ToolOutcome};
@@ -49,6 +50,7 @@ pub enum UiEvent {
         session: SessionStats,
     },
     Incomplete,
+    Notice(String),
     TurnFinished(Result<TurnResult, AgentError>),
 }
 
@@ -208,6 +210,22 @@ impl App {
         self.input_index = None;
         self.reasoning_index = None;
         self.tool_index = None;
+    }
+
+    pub fn restore_session(&mut self, agent: &Agent) {
+        self.sync_from_agent(agent);
+        self.reset_transcript();
+        for (is_user, text) in conversation_messages(agent.history()) {
+            self.transcript.push(if is_user {
+                BlockKind::User(text)
+            } else {
+                BlockKind::Assistant {
+                    text,
+                    streaming: false,
+                    cancelled: false,
+                }
+            });
+        }
     }
 
     pub fn start_turn(&mut self, cancel: CancelToken) {
@@ -420,6 +438,12 @@ impl App {
                     text: "a resposta terminou incompleta (limite de tokens atingido?). Tente aumentar \
                            max_output_tokens ou reduzir o reasoning_effort."
                         .to_string(),
+                });
+            }
+            UiEvent::Notice(text) => {
+                self.transcript.push(BlockKind::Notice {
+                    level: NoticeLevel::Info,
+                    text,
                 });
             }
             UiEvent::TurnFinished(result) => self.finish_turn(result),
@@ -893,6 +917,9 @@ impl App {
         let toggle = result.toggle_mouse;
         if toggle {
             self.mouse_captured = !self.mouse_captured;
+        }
+        if result.resumed {
+            self.restore_session(agent);
         }
         self.apply_command_result(result);
         self.sync_from_agent(agent);
@@ -2065,9 +2092,8 @@ mod tests {
                 level: MessageLevel::Info,
                 text: "Comando executado.".to_string(),
             }],
-            quit: false,
             cleared: true,
-            toggle_mouse: false,
+            ..Default::default()
         });
         let (_, text) = draw(&mut a, 80, 20);
         let all = joined(&text);

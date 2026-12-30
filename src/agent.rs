@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -14,6 +15,7 @@ use crate::client::{
 };
 use crate::config::{Config, ReasoningEffort};
 use crate::instructions::{build_instructions, load_agents_instructions};
+use crate::sessions::{Journal, Record, SessionEntry, SessionStore, discard_reasoning};
 use crate::tools::{
     ToolCallInfo, ToolContext, ToolOutcome, describe_call, execute_tool, is_mutating_tool,
     outside_cwd_paths, preview_call, tool_call_info, tool_definitions,
@@ -21,6 +23,8 @@ use crate::tools::{
 use crate::usage::{TokenUsage, pricing_for};
 
 pub const DEFAULT_MAX_ITERATIONS: usize = 60;
+
+const PERSISTENCE_NOTICE: &str = "Aviso: não foi possível salvar a sessão (falha de disco ou de permissão). A conversa continua, mas sem persistência; os turnos anteriores podem ficar fora do arquivo.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalDecision {
@@ -53,12 +57,13 @@ pub trait Ui {
     fn approve(&mut self, name: &str, description: &str, preview: &str) -> ApprovalDecision;
     fn on_usage(&mut self, usage: &TokenUsage, session: &SessionStats);
     fn on_incomplete(&mut self);
+    fn on_notice(&mut self, _message: &str) {}
 }
 
 /// Complemento usado em `/custo` e no resumo ao sair quando o custo é parcial.
 pub const PARTIAL_COST_NOTE: &str = " (parcial: cancelamento ou modelo sem preço)";
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct SessionStats {
     pub usage: TokenUsage,
     pub cost_brl: f64,
@@ -160,6 +165,11 @@ pub struct Agent {
     config: AgentConfig,
     history: Vec<Value>,
     stats: SessionStats,
+    session_store: Option<SessionStore>,
+    journal: Option<Journal>,
+    resumed_items: usize,
+    /// Aviso de modo degradado já emitido para a falha atual de gravação.
+    persistence_warned: bool,
 }
 
 impl Agent {
@@ -169,6 +179,10 @@ impl Agent {
             config,
             history: Vec::new(),
             stats: SessionStats::new(),
+            session_store: None,
+            journal: None,
+            resumed_items: 0,
+            persistence_warned: false,
         }
     }
 
@@ -182,6 +196,76 @@ impl Agent {
 
     pub fn stats(&self) -> &SessionStats {
         &self.stats
+    }
+
+    pub fn set_session_store(&mut self, store: SessionStore) {
+        self.journal = None;
+        self.resumed_items = 0;
+        self.persistence_warned = false;
+        self.session_store = Some(store);
+    }
+
+    pub fn saved_sessions(&self) -> std::io::Result<Vec<SessionEntry>> {
+        self.session_store()?.list()
+    }
+
+    pub fn resume(
+        &mut self,
+        entry: &SessionEntry,
+        keep_current_model: bool,
+    ) -> std::io::Result<()> {
+        let mut saved = self.session_store()?.open(entry)?;
+        let missing = interrupted_tool_results(&saved.history);
+        if !missing.is_empty() {
+            saved.journal.append(
+                Record::Append {
+                    items: missing.clone(),
+                    stats: None,
+                    model: None,
+                },
+                self.session_store()?,
+            )?;
+            saved.history.extend(missing);
+        }
+        self.history = saved.history;
+        self.resumed_items = self.history.len();
+        self.stats = saved.stats;
+        if !keep_current_model && let Some(model) = saved.model {
+            self.set_model(model);
+        }
+        self.journal = Some(saved.journal);
+        Ok(())
+    }
+
+    fn session_store(&self) -> std::io::Result<&SessionStore> {
+        self.session_store
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("o caminho para as sessões não está configurado."))
+    }
+
+    fn append_history(&mut self, items: Vec<Value>, record_cost: bool, ui: &mut dyn Ui) {
+        // A memória é a dona da verdade: o histórico cresce mesmo se o diário
+        // falhar (disco cheio, antivírus), e a sessão segue sem persistência.
+        self.history.extend(items.iter().cloned());
+        if let Some(store) = &self.session_store {
+            let record = Record::Append {
+                items,
+                stats: record_cost.then(|| self.stats.clone()),
+                model: Some(self.config.model.clone()),
+            };
+            let outcome = if let Some(journal) = self.journal.as_mut() {
+                journal.append(record, store)
+            } else {
+                match store.create(record) {
+                    Ok(journal) => {
+                        self.journal = Some(journal);
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                }
+            };
+            self.record_outcome(outcome, ui);
+        }
     }
 
     pub fn set_model(&mut self, model: impl Into<String>) {
@@ -208,6 +292,9 @@ impl Agent {
     pub fn reset(&mut self) {
         self.history.clear();
         self.stats = SessionStats::new();
+        self.journal = None;
+        self.resumed_items = 0;
+        self.persistence_warned = false;
     }
 
     /// Esforço de raciocínio que será efetivamente usado neste modelo
@@ -260,43 +347,20 @@ impl Agent {
         user_input: &str,
         ui: &mut dyn Ui,
     ) -> Result<TurnResult, AgentError> {
-        let history_start = self.history.len();
-        self.history
-            .push(json!({"role": "user", "content": user_input}));
+        let mut history_start = self.history.len();
+        self.append_history(
+            vec![json!({"role": "user", "content": user_input})],
+            false,
+            ui,
+        );
         let mut turn_usage = TokenUsage::default();
 
         for iteration in 0..self.config.max_iterations {
-            let request = self.build_request();
-            let cancel = ui.on_request_start();
-            let already_cancelled = cancel.is_cancelled();
-            let result = {
-                let mut on_event = |ev: StreamEvent<'_>| match ev {
-                    StreamEvent::TextDelta(text) => ui.on_text_delta(text),
-                    StreamEvent::ReasoningDelta(text) => ui.on_reasoning_delta(text),
-                };
-                self.client
-                    .stream_response_cancellable(&request, &mut on_event, &cancel)
-            };
-            ui.on_step_end();
-            let completion = match result {
-                Ok(c) => c,
-                Err(ClientError::Cancelled) => {
-                    // O turno cancelado sai inteiro do histórico (mensagem do
-                    // usuário, chamadas e saídas de ferramentas já concluídas)
-                    // para não ser reenviado como contexto no próximo pedido.
-                    self.history.truncate(history_start);
-                    if !already_cancelled {
-                        self.stats.cost_known = false;
-                    }
-                    return Err(AgentError::Cancelled);
-                }
-                Err(e) => return Err(AgentError::Client(e)),
-            };
+            let (completion, cancel) = self.request_turn_step(ui, &mut history_start)?;
             if completion.incomplete {
                 ui.on_incomplete();
             }
 
-            self.history.extend(completion.output.iter().cloned());
             match pricing_for(&self.config.model) {
                 Some(price) => self.stats.cost_brl += completion.usage.cost_brl(&price),
                 None => self.stats.cost_known = false,
@@ -304,9 +368,10 @@ impl Agent {
             self.stats.usage.add(&completion.usage);
             self.stats.requests += 1;
             turn_usage.add(&completion.usage);
+            let calls = extract_function_calls(&completion.output);
+            self.append_history(completion.output, true, ui);
             ui.on_usage(&completion.usage, &self.stats);
 
-            let calls = extract_function_calls(&completion.output);
             if calls.is_empty() {
                 return Ok(TurnResult {
                     text: completion.text,
@@ -318,18 +383,119 @@ impl Agent {
                 let Some(outcome) = self.run_tool_call(&call, ui, &cancel) else {
                     break;
                 };
-                self.history.push(json!({
-                    "type": "function_call_output",
-                    "call_id": call.call_id,
-                    "output": outcome.content,
-                }));
+                self.append_history(
+                    vec![json!({
+                        "type": "function_call_output",
+                        "call_id": call.call_id,
+                        "output": outcome.content,
+                    })],
+                    false,
+                    ui,
+                );
             }
             if cancel.is_cancelled() {
-                self.history.truncate(history_start);
+                self.cancel_turn(history_start, ui);
                 return Err(AgentError::Cancelled);
             }
         }
         Err(AgentError::MaxIterations(self.config.max_iterations))
+    }
+
+    fn request_turn_step(
+        &mut self,
+        ui: &mut dyn Ui,
+        history_start: &mut usize,
+    ) -> Result<(Completion, CancelToken), AgentError> {
+        loop {
+            let request = self.build_request();
+            let cancel = ui.on_request_start();
+            let already_cancelled = cancel.is_cancelled();
+            let result = self.client.stream_response_cancellable(
+                &request,
+                &mut |ev| match ev {
+                    StreamEvent::TextDelta(text) => ui.on_text_delta(text),
+                    StreamEvent::ReasoningDelta(text) => ui.on_reasoning_delta(text),
+                },
+                &cancel,
+            );
+            ui.on_step_end();
+            match result {
+                Ok(completion) => return Ok((completion, cancel)),
+                Err(ClientError::Cancelled) => {
+                    if !already_cancelled {
+                        self.stats.cost_known = false;
+                    }
+                    self.cancel_turn(*history_start, ui);
+                    return Err(AgentError::Cancelled);
+                }
+                Err(error) if rejected_saved_reasoning(&error) => {
+                    let previous = self.history.len();
+                    if !self.discard_rejected_reasoning(ui) {
+                        return Err(error.into());
+                    }
+                    *history_start -= previous - self.history.len();
+                    ui.on_notice(
+                        "A Maritaca recusou o raciocínio salvo. Reenviando a conversa sem ele.",
+                    );
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    fn discard_rejected_reasoning(&mut self, ui: &mut dyn Ui) -> bool {
+        if !self.history[..self.resumed_items]
+            .iter()
+            .any(|item| item["type"] == "reasoning")
+        {
+            return false;
+        }
+        self.record_session(
+            Record::DiscardReasoning {
+                before: self.resumed_items,
+            },
+            ui,
+        );
+        discard_reasoning(&mut self.history, std::mem::take(&mut self.resumed_items));
+        true
+    }
+
+    /// Cancela o turno: a memória manda; o registro no diário é melhor
+    /// esforço, para o Esc nunca depender do disco.
+    fn cancel_turn(&mut self, history_start: usize, ui: &mut dyn Ui) {
+        self.history.truncate(history_start);
+        self.record_session(
+            Record::Truncate {
+                len: history_start,
+                stats: self.stats.clone(),
+            },
+            ui,
+        );
+    }
+
+    fn record_session(&mut self, record: Record, ui: &mut dyn Ui) {
+        if self.journal.is_none() {
+            return;
+        }
+        let outcome = match (&mut self.journal, &self.session_store) {
+            (Some(journal), Some(store)) => journal.append(record, store),
+            _ => return,
+        };
+        self.record_outcome(outcome, ui);
+    }
+
+    /// Registra o resultado de uma gravação no diário: em caso de falha, avisa
+    /// uma vez que a sessão deixou de ser salva e segue sem bloquear; quando a
+    /// gravação volta, o aviso pode se repetir numa falha futura.
+    fn record_outcome(&mut self, outcome: io::Result<()>, ui: &mut dyn Ui) {
+        match outcome {
+            Ok(()) => self.persistence_warned = false,
+            Err(_) if self.persistence_warned => {}
+            Err(_) => {
+                self.persistence_warned = true;
+                ui.on_notice(PERSISTENCE_NOTICE);
+            }
+        }
     }
 
     fn run_tool_call(
@@ -463,6 +629,45 @@ fn truncate_for_message(s: &str, max_chars: usize) -> String {
 /// Modelos da família S5 (com raciocínio e parâmetro `reasoning`).
 pub fn is_s5_model(model: &str) -> bool {
     model.trim().to_ascii_lowercase().starts_with("s5")
+}
+
+fn rejected_saved_reasoning(error: &ClientError) -> bool {
+    // Só um erro explícito de requisição inválida (400/422 com código)
+    // autoriza descartar o raciocínio salvo; falhas genéricas de rede ou
+    // servidor não devem apagar histórico.
+    let ClientError::InvalidRequest {
+        status: 400 | 422,
+        code: Some(code),
+        message,
+    } = error
+    else {
+        return false;
+    };
+    code == "invalid_encrypted_content"
+        || (matches!(
+            code.as_str(),
+            "array_above_max_length" | "invalid_value" | "invalid_request_error"
+        ) && (message.contains("reasoning") || message.contains("encrypted_content")))
+}
+
+fn interrupted_tool_results(history: &[Value]) -> Vec<Value> {
+    let turn = &history[history
+        .iter()
+        .rposition(|item| item["role"] == "user")
+        .unwrap_or(0)..];
+    extract_function_calls(turn)
+        .into_iter()
+        .filter(|call| {
+            !turn.iter().any(|item| {
+                item["type"] == "function_call_output" && item["call_id"] == call.call_id
+            })
+        })
+        .map(|call| json!({
+            "type": "function_call_output",
+            "call_id": call.call_id,
+            "output": "A sessão foi interrompida antes de registrar o resultado desta ferramenta. Confira o estado dos arquivos antes de repetir a ação.",
+        }))
+        .collect()
 }
 
 /// Extrai as chamadas de ferramenta (itens `function_call`) dos itens de saída.
@@ -628,6 +833,7 @@ mod tests {
         request_starts: usize,
         step_ends: usize,
         incomplete: usize,
+        notices: Vec<String>,
         cancel: CancelToken,
         cancel_after_step: bool,
         cancel_after_tool: bool,
@@ -687,6 +893,236 @@ mod tests {
         fn on_incomplete(&mut self) {
             self.incomplete += 1;
         }
+        fn on_notice(&mut self, message: &str) {
+            self.notices.push(message.into());
+        }
+    }
+
+    #[test]
+    fn sessao_retomada_reenvia_sem_raciocinio_recusado() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = || SessionStore::new(dir.path().join("sessoes"), dir.path(), None).unwrap();
+        let encrypted = json!({"type":"reasoning","encrypted_content":"blob","content":[]});
+        let mut initial = message_completion("Guardado.", 3, 5);
+        initial.output.insert(0, encrypted.clone());
+        let mut agent = Agent::new(
+            Box::new(ScriptedClient::new(vec![Ok(initial)])),
+            agent_config(dir.path()),
+        );
+        agent.set_session_store(store());
+        agent
+            .run_turn("Lembre da cor azul.", &mut TestUi::default())
+            .unwrap();
+        drop(agent);
+
+        let rejection = ClientError::InvalidRequest {
+            status: 400,
+            code: Some("invalid_encrypted_content".into()),
+            message: "Não foi possível abrir o raciocínio".into(),
+        };
+        let mut final_turn = message_completion("Azul.", 9, 2);
+        let new_reasoning =
+            json!({"type":"reasoning","encrypted_content":"novo-blob","content":[]});
+        final_turn.output.insert(0, new_reasoning.clone());
+        #[derive(Clone)]
+        struct Shared(std::sync::Arc<ScriptedClient>);
+        impl LlmClient for Shared {
+            fn stream_response(
+                &self,
+                request: &ResponsesRequest,
+                events: &mut dyn FnMut(StreamEvent<'_>),
+            ) -> Result<Completion, ClientError> {
+                self.0.stream_response(request, events)
+            }
+        }
+        let client = Shared(std::sync::Arc::new(ScriptedClient::new(vec![
+            Err(rejection),
+            Ok(final_turn),
+        ])));
+        let mut resumed = Agent::new(Box::new(client.clone()), agent_config(dir.path()));
+        resumed.set_session_store(store());
+        resumed
+            .resume(&resumed.saved_sessions().unwrap()[0], false)
+            .unwrap();
+        let mut ui = TestUi::default();
+        let result = resumed.run_turn("Qual era a cor?", &mut ui).unwrap();
+        assert_eq!(result.text, "Azul.");
+        assert_eq!(ui.notices.len(), 1);
+        assert!(ui.notices[0].contains("Reenviando"));
+        let requests = client.0.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].input[1], encrypted);
+        assert_eq!(
+            requests[1].input,
+            vec![
+                requests[0].input[0].clone(),
+                requests[0].input[2].clone(),
+                requests[0].input[3].clone()
+            ]
+        );
+        assert_eq!(resumed.stats().requests, 2);
+        drop(resumed);
+
+        let store = store();
+        let saved = store.open(&store.list().unwrap()[0]).unwrap();
+        assert!(!saved.history.contains(&encrypted));
+        assert!(saved.history.contains(&new_reasoning));
+    }
+
+    #[test]
+    fn sessao_retomada_completa_o_historico_sem_reexecutar_ferramentas() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = || SessionStore::new(dir.path().join("sessoes"), dir.path(), None).unwrap();
+        let make_agent = || {
+            let mut agent = Agent::new(
+                Box::new(ScriptedClient::new(vec![])),
+                agent_config(dir.path()),
+            );
+            agent.set_session_store(store());
+            agent
+        };
+        let mut agent = make_agent();
+        agent.append_history(
+            vec![json!({"role":"user","content":"Crie um arquivo"})],
+            false,
+            &mut TestUi::new(false),
+        );
+        let completion = call_completion(
+            vec![
+                (
+                    "c1",
+                    "write",
+                    r#"{"path":"nao-repetir.txt","content":"oi"}"#,
+                ),
+                ("c2", "read", "{}"),
+            ],
+            true,
+        );
+        agent.stats.requests = 1;
+        agent.stats.cost_brl = 0.000175;
+        agent.append_history(completion.output, true, &mut TestUi::new(false));
+        agent.append_history(
+            vec![json!({"type":"function_call_output","call_id":"c2","output":"ok"})],
+            false,
+            &mut TestUi::new(false),
+        );
+        drop(agent);
+
+        let mut resumed = make_agent();
+        resumed
+            .resume(&resumed.saved_sessions().unwrap()[0], false)
+            .unwrap();
+        let input = resumed.build_request().input;
+        assert_eq!(input.len(), 6);
+        assert_eq!(input[1]["encrypted_content"], "criptografado");
+        assert_eq!(input[4]["call_id"], "c2");
+        assert_eq!(input[5]["call_id"], "c1");
+        assert!(
+            input[5]["output"]
+                .as_str()
+                .unwrap()
+                .contains("interrompida")
+        );
+        assert!(!dir.path().join("nao-repetir.txt").exists());
+        assert_eq!(resumed.stats().requests, 1);
+        assert!((resumed.stats().cost_brl - 0.000175).abs() < 1e-10);
+
+        resumed.reset();
+        assert!(resumed.history().is_empty());
+        assert_eq!(resumed.stats().requests, 0);
+        let stored = store();
+        let saved = stored.open(&stored.list().unwrap()[0]).unwrap();
+        assert_eq!(saved.history, input);
+    }
+
+    #[test]
+    fn falha_de_gravacao_nao_perde_resposta_nem_trava_o_diario() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = || SessionStore::new(dir.path().join("sessoes"), dir.path(), None).unwrap();
+        let client = ScriptedClient::new(vec![
+            Ok(message_completion("Primeira.", 5, 2)),
+            Ok(message_completion("Segunda.", 8, 3)),
+            Ok(message_completion("Terceira.", 11, 4)),
+        ]);
+        let mut agent = Agent::new(Box::new(client), agent_config(dir.path()));
+        agent.set_session_store(store());
+        let mut ui = TestUi::default();
+        agent.run_turn("Primeira pergunta", &mut ui).unwrap();
+        assert_eq!(ui.notices.len(), 0);
+
+        // Disco indisponível: a resposta segue na memória e o usuário é avisado uma vez.
+        agent.journal.as_mut().unwrap().sabotage();
+        agent.run_turn("Segunda pergunta", &mut ui).unwrap();
+        assert_eq!(agent.history().len(), 4);
+        assert!(
+            agent.history()[3]["content"][0]["text"] == "Segunda.",
+            "{:?}",
+            agent.history()[3]
+        );
+        assert_eq!(ui.notices.len(), 1);
+        assert!(
+            ui.notices[0].contains("sem persistência"),
+            "{:?}",
+            ui.notices
+        );
+
+        // Reparo: a gravação volta e o arquivo abre de forma consistente.
+        agent.journal.as_mut().unwrap().repair();
+        agent.run_turn("Terceira pergunta", &mut ui).unwrap();
+        assert_eq!(agent.history().len(), 6);
+        assert_eq!(ui.notices.len(), 1);
+        drop(agent);
+
+        let saved = store().open(&store().list().unwrap()[0]).unwrap();
+        assert_eq!(saved.history.len(), 4);
+        assert_eq!(saved.history[1]["content"][0]["text"], "Primeira.");
+        assert_eq!(saved.history[3]["content"][0]["text"], "Terceira.");
+    }
+
+    #[test]
+    fn esc_grava_truncamento_so_depois_de_truncar_a_memoria() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = || SessionStore::new(dir.path().join("sessoes"), dir.path(), None).unwrap();
+        let mut agent = Agent::new(
+            Box::new(ScriptedClient::new(vec![Err(ClientError::Cancelled)])),
+            agent_config(dir.path()),
+        );
+        agent.set_session_store(store());
+        let mut ui = TestUi::default();
+        let result = agent.run_turn("Pergunta cancelada", &mut ui);
+        assert!(matches!(result, Err(AgentError::Cancelled)), "{result:?}");
+        assert!(agent.history().is_empty());
+        drop(agent);
+
+        let saved = store().open(&store().list().unwrap()[0]).unwrap();
+        assert!(saved.history.is_empty());
+    }
+
+    #[test]
+    fn recusa_de_raciocinio_salvo_exige_erro_explicito_de_requisicao() {
+        let valida = |status, code: Option<&str>| ClientError::InvalidRequest {
+            status,
+            code: code.map(str::to_string),
+            message: "o raciocínio salvo (reasoning) não pôde ser aberto".into(),
+        };
+        assert!(rejected_saved_reasoning(&valida(
+            400,
+            Some("invalid_encrypted_content")
+        )));
+        assert!(rejected_saved_reasoning(&valida(
+            422,
+            Some("invalid_value")
+        )));
+        assert!(!rejected_saved_reasoning(&valida(
+            500,
+            Some("invalid_value")
+        )));
+        assert!(!rejected_saved_reasoning(&valida(400, None)));
+        // Falha genérica de API não autoriza apagar o histórico.
+        assert!(!rejected_saved_reasoning(&ClientError::Api {
+            code: None,
+            message: "modelo recusou o reasoning salvo".into(),
+        }));
     }
 
     #[test]

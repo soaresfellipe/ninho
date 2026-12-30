@@ -6,6 +6,7 @@ use std::path::Path;
 
 use crate::agent::{Agent, PARTIAL_COST_NOTE};
 use crate::config::ReasoningEffort;
+use crate::sessions::{format_session_entries, session_choice};
 use crate::usage::{format_brl, format_int};
 
 pub const HELP_TEXT: &str = "\
@@ -17,7 +18,8 @@ Comandos:
   /auto               liga ou desliga a aprovação automática de write, edit, shell e acesso fora do projeto
   /mouse              liga ou desliga a captura do mouse na tela cheia (para copiar texto)
   /custo              mostra o uso de tokens e o custo estimado da sessão
-  /limpar             apaga a conversa e as estatísticas da sessão
+  /sessoes [número]   lista as sessões desta pasta ou retoma a escolhida
+  /nova, /limpar      limpa a tela e começa uma conversa nova (a anterior fica salva)
   /sair               encerra o ninho
 
 Acesso:
@@ -66,6 +68,7 @@ pub struct CommandResult {
     pub messages: Vec<Message>,
     pub quit: bool,
     pub cleared: bool,
+    pub resumed: bool,
     pub toggle_mouse: bool,
 }
 
@@ -202,20 +205,45 @@ pub fn execute_command(
                 )
             },
         },
-        "/limpar" | "/clear" => {
+        "/limpar" | "/clear" | "/nova" => {
             agent.reset();
             CommandResult {
                 cleared: true,
                 ..CommandResult::default().info(format!(
-                    "Conversa e estatísticas zeradas. Modelo: {}.",
+                    "Conversa e estatísticas zeradas; a anterior continua salva. Modelo: {}.",
                     agent.config().model
                 ))
             }
         }
+        "/sessoes" => session_command(agent, arg),
         "/custo" | "/stats" => CommandResult::default().plain(format_session_stats(agent, cwd)),
         other => CommandResult::default().error(format!(
             "Comando desconhecido: {other}. Use /ajuda para ver os comandos."
         )),
+    }
+}
+
+fn session_command(agent: &mut Agent, arg: &str) -> CommandResult {
+    let result = CommandResult::default();
+    let entries = match agent.saved_sessions() {
+        Ok(entries) => entries,
+        Err(error) => return result.error(format!("Não foi possível listar as sessões: {error}")),
+    };
+    if entries.is_empty() {
+        return result.info("Não há outras sessões disponíveis nesta pasta.");
+    }
+    if arg.is_empty() {
+        return result.info(format!(
+            "{}\nDigite /sessoes seguido do número para retomar.",
+            format_session_entries(&entries),
+        ));
+    }
+    match session_choice(arg, &entries).and_then(|entry| agent.resume(entry, false)) {
+        Ok(()) => CommandResult {
+            resumed: true,
+            ..result.info("Sessão retomada. O custo acumulado foi restaurado.")
+        },
+        Err(error) => result.error(format!("Não foi possível retomar a sessão: {error}")),
     }
 }
 

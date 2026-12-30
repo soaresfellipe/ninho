@@ -58,10 +58,22 @@ pub const COMMANDS: &[CommandSpec] = &[
         summary: "mostra tokens e custo estimado da sessão",
     },
     CommandSpec {
+        name: "/sessoes",
+        aliases: &[],
+        args: "[número]",
+        summary: "lista ou retoma as sessões desta pasta",
+    },
+    CommandSpec {
+        name: "/nova",
+        aliases: &[],
+        args: "",
+        summary: "inicia outra conversa sem apagar a anterior",
+    },
+    CommandSpec {
         name: "/limpar",
         aliases: &["/clear"],
         args: "",
-        summary: "apaga a conversa e as estatísticas da sessão",
+        summary: "limpa a tela e começa uma conversa nova",
     },
     CommandSpec {
         name: "/sair",

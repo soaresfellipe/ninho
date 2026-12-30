@@ -96,6 +96,8 @@ fn base_command(cwd: &std::path::Path, config: &std::path::Path) -> Command {
     let mut cmd = Command::new(BIN);
     cmd.current_dir(cwd)
         .env("NINHO_CONFIG", config)
+        .env("APPDATA", config.parent().unwrap_or(cwd))
+        .env("XDG_CONFIG_HOME", config.parent().unwrap_or(cwd))
         .env_remove("MARITACA_API_KEY")
         .env_remove("NINHO_MODEL")
         .env_remove("NINHO_REASONING_EFFORT")
@@ -122,6 +124,121 @@ fn ajuda_e_versao_funcionam() {
     let out = Command::new(BIN).arg("--version").output().unwrap();
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).starts_with("ninho "));
+}
+
+#[test]
+fn retoma_a_ultima_sessao_ou_a_sessao_escolhida() {
+    let encrypted = json!({"type":"reasoning","encrypted_content":"blob-opaco","content":[]});
+    let reply = |text: &str| {
+        let body = sse(&[("response.completed", json!({
+            "type": "response.completed",
+            "response": {
+                "output": [
+                    encrypted,
+                    {"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}
+                ],
+                "usage": {"input_tokens": 1_000_000, "output_tokens": 200_000}
+            }
+        }).to_string())]);
+        (
+            200,
+            vec![("Content-Type", "text/event-stream".into())],
+            body,
+        )
+    };
+    let server = MockServer::start(vec![reply("a"), reply("b"), reply("c")]);
+    let dir = tempfile::tempdir().unwrap();
+    let config = empty_config(&dir);
+    let command = || {
+        let mut cmd = base_command(dir.path(), &config);
+        cmd.env("MARITACA_API_KEY", "chave-falsa")
+            .env("NINHO_BASE_URL", server.base_url());
+        cmd
+    };
+    for args in [
+        ["-m", "S5-br-sp", "-p", "primeira conversa"],
+        ["-m", "S5", "-p", "outra conversa"],
+    ] {
+        let out = command().args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    let mut child = command()
+        .args(["--retomar", "-p", "continue a primeira"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"2\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let menu = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        menu.contains("· outra conversa") && menu.contains("· primeira conversa"),
+        "{menu}"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "c");
+
+    let requests = server.captured();
+    let request: Value = serde_json::from_str(&requests[2].2).unwrap();
+    assert_eq!(request["model"], "S5-br-sp");
+    assert_eq!(request["store"], false);
+    assert_eq!(request["input"][0]["content"], "primeira conversa");
+    assert_eq!(request["input"][1], encrypted);
+    assert_eq!(request["input"][3]["content"], "continue a primeira");
+
+    let mut child = command()
+        .arg("-c")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"/custo\n/nova\n/sessoes\n/sessoes 1\n/sair\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Requisições ao modelo: 2") && stdout.contains("R$ 2,60"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("S5-br-sp"), "{stdout}");
+    let new_conversation = stdout.split_once("a anterior continua salva").unwrap().1;
+    assert!(new_conversation.contains("Sessões desta pasta"), "{stdout}");
+    assert!(new_conversation.contains("Sessão retomada"), "{stdout}");
+    assert!(new_conversation.contains("primeira conversa"), "{stdout}");
+
+    let out = base_command(dir.path(), &config)
+        .args(["sessoes", "--limpar"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("removidas: 0"));
+}
+
+#[test]
+fn continuar_sem_sessoes_comeca_conversa_nova_em_vez_de_falhar() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = empty_config(&dir);
+    let mut child = base_command(dir.path(), &config)
+        .args(["-c"])
+        .env("MARITACA_API_KEY", "chave-falsa")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"/sair\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("não há sessões salvas"), "{stderr}");
 }
 
 #[test]

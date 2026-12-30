@@ -86,7 +86,8 @@ Comandos disponíveis na conversa:
 | `/auto` | Liga/desliga a aprovação automática de `write`, `edit` e `shell` |
 | `/mouse` | Liga/desliga a captura do mouse na tela cheia (para copiar texto) |
 | `/custo` | Mostra tokens e custo estimado da sessão |
-| `/limpar` | Apaga a conversa e zera as estatísticas |
+| `/sessoes [número]` | Lista as sessões desta pasta; com um número, retoma a conversa escolhida |
+| `/nova` ou `/limpar` | Começa uma conversa nova sem apagar a anterior |
 | `/sair` | Encerra (também funciona `Ctrl+D` com a entrada vazia ou `Ctrl+C` duas vezes) |
 
 ### Modo não interativo
@@ -104,6 +105,8 @@ Sem `--auto`, ferramentas que alteram arquivos, rodam comandos ou acessam caminh
 | Flag | Descrição |
 | --- | --- |
 | `-p, --prompt <TAREFA>` | Executa uma tarefa e sai (modo não interativo) |
+| `-c, --continuar` | Retoma a última sessão disponível da pasta atual |
+| `--retomar` | Mostra a lista de sessões da pasta atual para escolher |
 | `-m, --model <MODELO>` | Modelo da Maritaca (padrão: `S5`) |
 | `--effort <NIVEL>` | Esforço de raciocínio: `none`, `minimal`, `low`, `medium`, `high`, `xhigh` |
 | `-y, --auto` | Aprova automaticamente `write`, `edit`, `shell` e acesso fora do diretório do projeto (também aceita `--yolo`) |
@@ -113,6 +116,8 @@ Sem `--auto`, ferramentas que alteram arquivos, rodam comandos ou acessam caminh
 | `--log <ARQUIVO>` | Grava diagnóstico local JSONL; não sobrescreve um arquivo existente |
 
 Use `ninho relatar-erro --log <ARQUIVO>` para ler um diagnóstico e gerar um rascunho, sem publicar nada. Veja o [guia de diagnóstico](docs/solucao-de-problemas.md#gerar-um-rascunho-de-relato).
+
+As sessões são salvas localmente a cada etapa da conversa, inclusive no modo `-p`. Ao retomar no modo interativo, o ninho mostra as mensagens anteriores e restaura o custo acumulado. `ninho sessoes --limpar` remove as sessões inativas há mais de 30 dias, de todas as pastas; não há exclusão automática. Veja onde os dados ficam na seção [Sessões salvas](PRIVACIDADE.md#sessões-salvas).
 
 ## Modelos e preços
 

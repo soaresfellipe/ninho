@@ -11,6 +11,7 @@ pub mod input;
 pub mod instructions;
 pub mod markdown;
 pub mod sanitize;
+pub mod sessions;
 pub mod textutil;
 pub mod theme;
 pub mod tools;

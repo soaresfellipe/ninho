@@ -1,4 +1,4 @@
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -11,6 +11,10 @@ use ninho::commands::{self, MessageLevel};
 use ninho::config::{self, Config, ConfigOverrides};
 use ninho::diagnostico::{self, ClienteComLog, Evento, Log};
 use ninho::sanitize::sanitize_terminal;
+use ninho::sessions::{
+    SessionEntry, SessionStore, clean_old, conversation_messages, format_session_entries,
+    session_choice,
+};
 use ninho::tui;
 use ninho::ui::TerminalUi;
 
@@ -23,6 +27,17 @@ use ninho::ui::TerminalUi;
                   (S5, S5-nano, S5-br-sp e Sabiá 4) para ler, editar e executar comandos no seu projeto."
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    /// Continua a última sessão disponível desta pasta
+    #[arg(short = 'c', long = "continuar", conflicts_with = "resume_pick")]
+    resume_latest: bool,
+
+    /// Mostra as sessões desta pasta para escolher qual retomar
+    #[arg(long = "retomar")]
+    resume_pick: bool,
+
     /// Tarefa para executar e sair (modo não interativo)
     #[arg(short = 'p', long = "prompt", value_name = "TAREFA")]
     prompt: Option<String>,
@@ -54,13 +69,16 @@ struct Cli {
     /// Arquivo local de diagnóstico JSONL (alternativa: NINHO_LOG)
     #[arg(long, global = true, value_name = "ARQUIVO")]
     log: Option<PathBuf>,
-
-    #[command(subcommand)]
-    comando: Option<Comando>,
 }
 
 #[derive(Subcommand, Debug)]
-enum Comando {
+enum Command {
+    /// Gerencia as sessões salvas no computador
+    Sessoes {
+        /// Remove as sessões inativas há mais de 30 dias
+        #[arg(long = "limpar", required = true)]
+        clean: bool,
+    },
     /// Gera um rascunho de issue para revisão, sem enviar nada
     RelatarErro,
 }
@@ -72,7 +90,7 @@ fn main() -> ExitCode {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
     });
-    if matches!(cli.comando, Some(Comando::RelatarErro)) {
+    if matches!(cli.command, Some(Command::RelatarErro)) {
         return match diagnostico::rascunho(log_path.as_deref()) {
             Ok(texto) => {
                 print!("{texto}");
@@ -107,6 +125,16 @@ fn executar(cli: Cli, log: Option<&Log>) -> ExitCode {
     registrar(Evento::Inicio);
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let env = |key: &str| std::env::var(key).ok();
+    let session_root = config::config_dir(&env).map(|path| path.join("sessoes"));
+    if let Some(Command::Sessoes { clean: true }) = cli.command {
+        return match session_root.as_deref().map(clean_old).transpose() {
+            Ok(count) => {
+                println!("Sessões antigas removidas: {}.", count.unwrap_or(0));
+                ExitCode::SUCCESS
+            }
+            Err(e) => session_error(e),
+        };
+    }
 
     let overrides = ConfigOverrides {
         model: cli.model.clone(),
@@ -145,6 +173,34 @@ fn executar(cli: Cli, log: Option<&Log>) -> ExitCode {
         None => Box::new(client),
     };
     let mut agent = Agent::new(client, agent_config);
+    if let Some(root) = session_root {
+        match SessionStore::new(root, &cwd, config.api_key) {
+            Ok(store) => agent.set_session_store(store),
+            Err(e) => return session_error(e),
+        }
+    }
+    if cli.resume_latest || cli.resume_pick {
+        let entries = match agent.saved_sessions() {
+            Ok(entries) => entries,
+            Err(e) => return session_error(e),
+        };
+        if entries.is_empty() {
+            eprintln!("aviso: não há sessões salvas nesta pasta; começando uma conversa nova.");
+        } else {
+            let entry = if cli.resume_pick {
+                match pick_session(&entries) {
+                    Ok(Some(entry)) => entry,
+                    Ok(None) => return ExitCode::SUCCESS,
+                    Err(e) => return session_error(e),
+                }
+            } else {
+                &entries[0]
+            };
+            if let Err(e) = agent.resume(entry, cli.model.is_some()) {
+                return session_error(e);
+            }
+        }
+    }
 
     if let Some(prompt) = cli.prompt {
         if prompt.trim().is_empty() {
@@ -171,6 +227,23 @@ fn executar(cli: Cli, log: Option<&Log>) -> ExitCode {
     }
 
     interactive(agent, &env, &cwd)
+}
+
+fn session_error(error: impl std::fmt::Display) -> ExitCode {
+    eprintln!("erro de sessão: {}", sanitize_terminal(&error.to_string()));
+    ExitCode::from(1)
+}
+
+fn pick_session(entries: &[SessionEntry]) -> io::Result<Option<&SessionEntry>> {
+    eprintln!("{}", format_session_entries(entries));
+    eprintln!("Digite o número da sessão (Enter cancela):");
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    let choice = line.trim();
+    if choice.is_empty() {
+        return Ok(None);
+    }
+    session_choice(choice, entries).map(Some)
 }
 
 fn check_api_key(config: &Config, env: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
@@ -224,6 +297,7 @@ fn interactive(agent: Agent, env: &dyn Fn(&str) -> Option<String>, cwd: &Path) -
 fn interactive_text(mut agent: Agent, cwd: &Path, stdin_tty: bool) -> ExitCode {
     let mut ui = TerminalUi::interactive(agent.config().show_reasoning);
     print_banner(&mut ui, &agent, cwd);
+    show_restored_session(&agent, &mut ui);
     if !stdin_tty {
         ui.set_interactive(false);
         ui.set_can_prompt(false);
@@ -274,6 +348,9 @@ fn interactive_text(mut agent: Agent, cwd: &Path, stdin_tty: bool) -> ExitCode {
 fn process_input(line: &str, agent: &mut Agent, ui: &mut TerminalUi, cwd: &Path) -> bool {
     if line.starts_with('/') {
         let result = commands::execute_command(line, agent, cwd, None);
+        if result.resumed {
+            show_restored_session(agent, ui);
+        }
         for message in result.messages {
             match message.level {
                 MessageLevel::Info => ui.info(&message.text),
@@ -293,4 +370,23 @@ fn process_input(line: &str, agent: &mut Agent, ui: &mut TerminalUi, cwd: &Path)
     }
     ui.plain("");
     true
+}
+
+fn show_restored_session(agent: &Agent, ui: &mut TerminalUi) {
+    if agent.history().is_empty() && agent.stats().requests == 0 {
+        return;
+    }
+    for (is_user, text) in conversation_messages(agent.history()) {
+        let speaker = if is_user { "Você" } else { "ninho" };
+        ui.plain(&format!("{speaker}:\n{text}"));
+    }
+    ui.info(&format!(
+        "Custo acumulado: {}{}",
+        ninho::usage::format_brl(agent.stats().cost_brl),
+        if agent.stats().cost_known {
+            ""
+        } else {
+            ninho::agent::PARTIAL_COST_NOTE
+        }
+    ));
 }

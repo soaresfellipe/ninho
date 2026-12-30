@@ -184,6 +184,10 @@ impl Ui for TuiUi {
     fn on_incomplete(&mut self) {
         let _ = self.tx.send(UiEvent::Incomplete);
     }
+
+    fn on_notice(&mut self, message: &str) {
+        let _ = self.tx.send(UiEvent::Notice(message.to_owned()));
+    }
 }
 
 /// Executa a interface em tela cheia até o usuário sair. Sempre restaura o
@@ -208,6 +212,10 @@ pub fn run_tui(
         .unwrap_or_default();
     let (ui_tx, ui_rx) = mpsc::channel::<UiEvent>();
     let mut app = App::new(palette, glyphs, welcome, history, cwd.to_path_buf());
+    {
+        let guard = agent.lock().unwrap_or_else(|e| e.into_inner());
+        app.restore_session(&guard);
+    }
     update_summary(&app.session);
     install_panic_hook();
 
@@ -276,7 +284,16 @@ fn event_loop(
                     let result = {
                         let mut guard = agent.lock().unwrap_or_else(|e| e.into_inner());
                         let cwd = guard.config().cwd.clone();
-                        commands::execute_command(&line, &mut guard, &cwd, Some(app.mouse_captured))
+                        let result = commands::execute_command(
+                            &line,
+                            &mut guard,
+                            &cwd,
+                            Some(app.mouse_captured),
+                        );
+                        if result.resumed {
+                            app.restore_session(&guard);
+                        }
+                        result
                     };
                     if result.toggle_mouse {
                         let new_state = !app.mouse_captured;
