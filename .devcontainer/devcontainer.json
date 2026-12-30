@@ -1,0 +1,11 @@
+{
+  "name": "ninho (Rust)",
+  "image": "mcr.microsoft.com/devcontainers/rust:1-bookworm",
+  "remoteUser": "vscode",
+  "postCreateCommand": "rustup component add rustfmt clippy && cargo fetch --locked",
+  "customizations": {
+    "vscode": {
+      "extensions": ["rust-lang.rust-analyzer"]
+    }
+  }
+}

@@ -6,17 +6,20 @@ O `ninho` conversa com o modelo em streaming, lê e edita arquivos do seu projet
 
 ```
 › Crie um script Python que converte CSV em JSON e teste com um exemplo
-● write converter.py
-┌─ confirmação: write converter.py
-│ + import csv, json, sys
-│ + ...
-└─
-Permitir? [s] sim · [n] não · [a] sempre nesta sessão › s
-  permitido
+● Escrever(converter.py)
+  │ + import csv, json, sys
+  │ + ...
+╭⚠ Permitir write converter.py? ───────────────────────────────────────╮
+│❯ Sim                                                                  │
+│  Sim, liberar nesta sessão                                            │
+│  Não                                                                  │
+│ ↑/↓ escolhe · Enter confirma · Esc nega · 1/2/3 atalho                │
+╰───────────────────────────────────────────────────────────────────────╯
+  ⎿ Sim
   ⎿ Arquivo criado: converter.py (1200 bytes, 42 linhas).
-● shell python converter.py exemplo.csv
+● Shell(python converter.py exemplo.csv)
   ⎿ {"nome": "Ana", "idade": 30} · [código de saída: 0]
-  · tokens: 1.234 entrada · 567 saída (300 de raciocínio) · R$ 0,0034 nesta resposta · sessão: R$ 0,0102
+ S5 · esforço xhigh · 1.801 tokens · R$ 0,00204 · confirmações ligadas
 ```
 
 ## Requisitos
@@ -59,20 +62,33 @@ A chave também pode ficar no arquivo de configuração (`api_key = "..."`), mas
 ninho
 ```
 
-Entre no diretório do projeto e rode `ninho`. Os comandos disponíveis na conversa:
+Em um terminal interativo, o `ninho` abre em **tela cheia** (tela alternativa): a conversa ocupa a área principal com rolagem própria, a caixa de entrada fica fixa embaixo e o rodapé mostra modelo, esforço, tokens, custo estimado e o estado das confirmações. Em janela estreita o rodapé prioriza modelo e custo, depois tokens e o estado das confirmações (`confirmações`/`auto`), deixando o esforço por último para não truncar rótulos no meio. Ao abrir, a conversa mostra um cabeçalho compacto com versão, modelo/esforço, pasta e uma dica curta; a política de acesso e os atalhos completos ficam em `/ajuda`.
+
+- **Digite e `Enter`** envia. `Ctrl+J`, `Alt+Enter`, `Shift+Enter` ou `\` + `Enter` quebram a linha.
+- **`/`** abre a lista de comandos com autocompletar: digite para filtrar, `↑/↓` escolhem, `Tab` completa, `Enter` aceita e `Esc` fecha. `Enter` só executa o comando quando ele é a entrada inteira; com o menu aberto no meio de uma frase, `Enter` completa o token e preserva o resto do texto sem executar nada (o próximo `Enter` envia a mensagem).
+- **`@`** cita arquivos do projeto: digite `@` e parte do caminho para filtrar; `Tab`/`Enter` inserem `@caminho`. O `.gitignore` é respeitado mesmo fora de repositório git, diretórios pesados (`node_modules`, `target`, `vendor` etc.) são ignorados e dotfiles aparecem normalmente.
+- **Histórico**: `↑/↓` percorrem as mensagens anteriores quando a entrada tem uma linha só (com várias linhas, movem o cursor). Salvo em `%APPDATA%\ninho\history.txt` no Windows ou `~/.config/ninho/history.txt` no Linux/macOS.
+- **Rolagem**: roda do mouse, `PageUp`/`PageDown` e `Ctrl+Home`/`Ctrl+End` (topo/fim). A conversa volta sozinha para o fim quando chega conteúdo novo, se você já estava no fim; quando não está, aparece um indicador de conteúdo acima.
+- **Cancelar**: `Esc` cancela o turno sem fechar o `ninho` e impede o início das ferramentas pendentes, mesmo em `--auto`. O texto parcial fica marcado com `(resposta cancelada)`, mas o turno não é reenviado ao modelo. Uma requisição interrompida não conta como resposta concluída e pode deixar o custo `(parcial)`; o uso já recebido é preservado. Uma resposta final já completa, sem ferramentas pendentes, continua válida. `Ctrl+C` limpa a entrada ou cancela a resposta; duas vezes seguidas em até 2 s encerram. `Ctrl+D` com a entrada vazia também encerra.
+- **Copiar texto**: o `ninho` captura o mouse para a roda rolar a conversa. No Windows Terminal, use `Shift` + arrastar para selecionar; ou rode `/mouse` para liberar a captura do mouse e arrastar normalmente (rode de novo para voltar a capturar).
+- **Ao sair** (`/sair`, `Ctrl+C` duas vezes, `Ctrl+D`, erro ou pânico), o terminal é restaurado (cursor, cores e tela normal) e o `ninho` imprime um resumo curto da sessão com respostas, tokens e custo estimado.
+
+A interface se adapta ao redimensionamento. Sem cor (`NO_COLOR`, `TERM=dumb`) usa estilos sem cor; sem Unicode (`NINHO_ASCII=1`, `TERM=dumb` ou console legado do Windows) troca caixas, spinner e símbolos por equivalentes ASCII. A renderização de Markdown, realce de código, diffs e menus é feita pelo próprio `ninho` (sem depender de utilitários externos). Quando a entrada ou a saída não é um terminal (pipe, redirecionamento) ou `NINHO_PLAIN=1` está definido, o `ninho` cai no modo texto simples, sem tela cheia, lendo linhas do stdin.
+
+Comandos disponíveis na conversa:
 
 | Comando | O que faz |
 | --- | --- |
-| `/ajuda` | Mostra a ajuda |
+| `/ajuda` | Mostra a ajuda, os atalhos e a política de acesso (confirmações para `write`, `edit`, `shell` e caminhos fora do projeto; `-y`/`/auto`) |
 | `/modelo [nome]` | Lista os modelos ou troca o modelo da sessão |
 | `/esforco [nivel]` | Mostra ou define o `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh` ou `padrao`) |
 | `/raciocinio` | Mostra ou oculta o raciocínio do modelo |
 | `/auto` | Liga/desliga a aprovação automática de `write`, `edit` e `shell` |
+| `/mouse` | Liga/desliga a captura do mouse na tela cheia (para copiar texto) |
 | `/custo` | Mostra tokens e custo estimado da sessão |
-| `/limpar` | Apaga a conversa e zera as estatísticas |
-| `/sair` | Encerra (também funciona `Ctrl+D`) |
-
-`Ctrl+C` cancela a linha que está sendo digitada. Setas ↑/↓ navegam pelo histórico (salvo em `%APPDATA%\ninho\history.txt` no Windows ou `~/.config/ninho/history.txt` no Linux/macOS).
+| `/sessoes [número]` | Lista as sessões desta pasta; com um número, retoma a conversa escolhida |
+| `/nova` ou `/limpar` | Começa uma conversa nova sem apagar a anterior |
+| `/sair` | Encerra (também funciona `Ctrl+D` com a entrada vazia ou `Ctrl+C` duas vezes) |
 
 ### Modo não interativo
 
@@ -82,19 +98,23 @@ ninho -p "Crie um README.md com instruções de uso do projeto" --auto
 
 O texto final do assistente vai para o stdout; o progresso das ferramentas, avisos e o uso de tokens vão para o stderr. Assim dá para usar em scripts: `ninho -p "..." --auto > resposta.txt`.
 
-Sem `--auto`, ferramentas que alteram arquivos, rodam comandos ou acessam caminhos fora do diretório do projeto ficam bloqueadas quando não há terminal interativo (e são pedidas na confirmação quando há). O `-p` retorna código diferente de zero se a resposta final vier vazia (inclusive depois de usar ferramentas) ou se o stream terminar antes de `response.completed` (resposta interrompida).
+Sem `--auto`, ferramentas que alteram arquivos, rodam comandos ou acessam caminhos fora do diretório do projeto ficam bloqueadas quando não há terminal interativo (e são pedidas na confirmação quando há). O `-p` continua simples e amigável para scripts, com o mesmo formato de antes. O `-p` retorna código diferente de zero se a resposta final vier vazia (inclusive depois de usar ferramentas) ou se o stream terminar antes de `response.completed` (resposta interrompida).
 
 ### Flags
 
 | Flag | Descrição |
 | --- | --- |
 | `-p, --prompt <TAREFA>` | Executa uma tarefa e sai (modo não interativo) |
+| `-c, --continuar` | Retoma a última sessão disponível da pasta atual |
+| `--retomar` | Mostra a lista de sessões da pasta atual para escolher |
 | `-m, --model <MODELO>` | Modelo da Maritaca (padrão: `S5`) |
 | `--effort <NIVEL>` | Esforço de raciocínio: `none`, `minimal`, `low`, `medium`, `high`, `xhigh` |
 | `-y, --auto` | Aprova automaticamente `write`, `edit`, `shell` e acesso fora do diretório do projeto (também aceita `--yolo`) |
 | `--show-reasoning` | Mostra o raciocínio (resumo no S5; texto puro no S5-nano) |
 | `--max-output-tokens <N>` | Limite de tokens de saída por resposta |
 | `--base-url <URL>` | URL base da API (padrão: `https://chat.maritaca.ai/api`) |
+
+As sessões são salvas localmente a cada etapa da conversa, inclusive no modo `-p`. Ao retomar no modo interativo, o ninho mostra as mensagens anteriores e restaura o custo acumulado. `ninho sessoes --limpar` remove as sessões inativas há mais de 30 dias, de todas as pastas; não há exclusão automática. Veja onde os dados ficam na seção [Sessões salvas](PRIVACIDADE.md#sessões-salvas).
 
 ## Modelos e preços
 
@@ -134,7 +154,7 @@ Detalhes:
 - Resultados muito grandes são truncados para caber no contexto.
 - **Prévias de confirmação.** A prévia mostra até 40 linhas por bloco e diz explicitamente quando corta (`prévia truncada: N linhas omitidas de M`); linhas muito longas são marcadas com `[linha truncada]`. Em `edit`, a prévia mostra o contexto do arquivo ao redor do trecho e avisa quantas linhas ficaram fora. Sequências ANSI/escape e caracteres de controle vindos de arquivos, comandos e do modelo são removidos de tudo o que é impresso no terminal.
 
-Na confirmação, responda `s` (permite uma vez), `n` (nega, e o modelo é avisado para propor outra coisa) ou `a` (libera `write`, `edit`, `shell` e acesso fora do diretório do projeto pelo resto da sessão).
+Na tela cheia, a confirmação aparece como um menu com três opções — `Sim`, `Sim, liberar nesta sessão` e `Não` — navegável com `↑/↓` (ou `Tab`), atalhos `1`/`2`/`3`, `Enter` confirma e `Esc` nega. A prévia mostra a mudança proposta (no `edit`, o contexto do arquivo e o diff; no `write`, o início do conteúdo; fora do projeto, só caminho, tamanho e data). Em modo texto simples, responda `s` (permite uma vez), `n` (nega, e o modelo é avisado para propor outra coisa) ou `a` (libera `write`, `edit`, `shell` e acesso fora do diretório do projeto pelo resto da sessão).
 
 ## AGENTS.md
 
@@ -183,11 +203,13 @@ Precedência: padrões < arquivo < variáveis de ambiente < flags da linha de co
 
 - **Responses API em vez de Chat Completions.** A Maritaca recomenda a Responses API (`POST /v1/responses`) para projetos novos, e é nela que o fluxo de raciocínio + ferramentas está documentado por completo: cada resposta traz itens `reasoning` (com `encrypted_content` no S5 e texto puro no S5-nano) junto com os itens `function_call`. O `ninho` usa o modo sem estado (`store: false`, `include: ["reasoning.encrypted_content"]`) e devolve os itens de `output` no `input` da chamada seguinte, para o modelo retomar o raciocínio em vez de recomeçar a cada ferramenta. Na Chat Completions não há mecanismo documentado para devolver o raciocínio do S5. Veja [Reasoning](https://docs.maritaca.ai/en/reasoning) e [Responses API](https://docs.maritaca.ai/en/responses-api).
 - **Raciocínio no terminal.** No S5 o raciocínio é confidencial e só chega criptografado; com `--show-reasoning` o `ninho` pede `reasoning.summary: "auto"` e mostra o resumo em cinza. No S5-nano o raciocínio vem em texto puro e é exibido quando o item final chega (o stream não tem deltas de raciocínio).
-- **Interface de linha com streaming.** Em vez de ratatui, a primeira versão usa um REPL com `rustyline`, cores ANSI, spinner e streaming token a token. Funciona bem no Windows Terminal, mantém histórico e se comporta de forma previsível quando a saída é redirecionada.
+- **Tela cheia com `ratatui`, streaming e cancelamento.** A interface interativa usa `ratatui`/`crossterm` em tela alternativa, com a conversa em blocos (cabeçalho compacto de boas-vindas, mensagens, Markdown com realce de código, ferramentas `● Ferramenta(arg)` com resultado resumido em `⎿`, diffs coloridos com quebra marcada em janela estreita), caixa de entrada com borda e dicas, autocompletar de `/` e `@`, rodapé com prioridade em janela estreita e um menu de confirmação com prévia, uma linha de respiro acima e altura reduzida em janelas baixas. A paleta é verde (maritaca) com destaque amarelo. O cancelamento (`Esc`) usa um `CancelToken` verificado a cada evento do stream e durante o backoff dos retries: o cliente devolve `Cancelled` sem esperar o servidor, o agente descarta o turno cancelado do histórico e marca o custo como parcial, e a interface marca o texto parcial; uma resposta que já chegou completa não é descartada por um `Esc` tardio. Antes de existir `ratatui`, a primeira versão usava `rustyline`; hoje há um fallback em modo texto para pipes e `NINHO_PLAIN=1`.
 - **Cliente HTTP.** `reqwest` com Rustls (sem OpenSSL), timeout por operação de 600 s (modelos de raciocínio podem ficar longos períodos sem enviar bytes) e retries com backoff exponencial (1 s, 2 s, 4 s… até 30 s, respeitando `Retry-After`) para 408/409/425/429/5xx, falhas de conexão e timeouts transitórios. 401/403/400 não são repetidos e têm mensagens próprias em português; erros de configuração (URL inválida, cabeçalho malformado) falham na hora, sem retries. Um stream que termina sem `response.completed` é erro: a resposta pode estar incompleta e o comando retorna código diferente de zero.
 - **Testes sem rede.** O cliente é testado contra um servidor HTTP local (`tiny_http`) com respostas simuladas, incluindo SSE, erros e retries. O loop do agente usa um cliente roteirizado. Os testes do binário também usam um servidor local com um `--base-url` apontando para ele.
 
 ## Desenvolvimento
+
+Para preparar o ambiente e abrir seu primeiro PR, leia o [guia de contribuição](CONTRIBUTING.md). Para relatar uma falha em particular, siga a [política de segurança](SECURITY.md).
 
 ```bash
 cargo fmt --check
@@ -195,27 +217,43 @@ cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 ```
 
-O CI no GitHub Actions roda formatação, clippy, testes e build de release em `ubuntu-latest` e `windows-latest`, além de um job com a versão mínima do Rust declarada em `Cargo.toml` (`rust-version = "1.88"`). Para manter essa MSRV, o `Cargo.lock` fixa `rustyline` 17.0.2 (a partir da 18 ele usa `File::lock`, estável só no Rust 1.89) e `windows-registry` 0.101.0 (a 0.100 exige Rust 1.95).
+O CI no GitHub Actions roda formatação, clippy, testes e build de release em `ubuntu-latest` e `windows-latest`, além de um job com a versão mínima do Rust declarada em `Cargo.toml` (`rust-version = "1.88"`), também em `ubuntu-latest` e `windows-latest`. Para manter essa MSRV, o `Cargo.lock` fixa `windows-registry` 0.101.0 (a 0.100 exige Rust 1.95); as dependências da interface (`ratatui`, `crossterm`, `pulldown-cmark`, `unicode-width`) compilam e passam nos testes no Rust 1.88.
 
 Estrutura:
 
-- `src/client.rs`: cliente da Responses API (SSE, function calls, usage, erros e retries)
+- `src/client.rs`: cliente da Responses API (SSE, function calls, usage, erros, retries e cancelamento)
 - `src/agent.rs`: loop do agente (histórico, ferramentas, aprovação, estatísticas)
 - `src/tools.rs`: ferramentas `read`, `write`, `edit`, `list`, `grep` e `shell`
 - `src/config.rs`: configuração (TOML + ambiente + flags)
 - `src/instructions.rs`: instruções do sistema e leitura de `AGENTS.md`
 - `src/sanitize.rs`: remoção de sequências ANSI/escape e caracteres de controle antes de escrever no terminal
-- `src/ui.rs`: apresentação no terminal (streaming, raciocínio, confirmação, uso/custo)
+- `src/theme.rs`: paleta verde/amarelo, níveis de cor e degradação para ASCII
+- `src/textutil.rs`: largura de texto, quebra e truncamento de linhas com estilos
+- `src/markdown.rs` e `src/highlight.rs`: renderização de Markdown e realce de código
+- `src/diff.rs`: diff por linhas para prévias e resultados de `write`/`edit`
+- `src/complete.rs`: comandos `/` e busca de arquivos para `@`
+- `src/input.rs`: editor de entrada (cursor, linhas visuais, histórico)
+- `src/transcript.rs`: blocos da conversa e renderização (boas-vindas, mensagens, ferramentas, avisos)
+- `src/app.rs`: estado da tela cheia (eventos, atalhos, rolagem, menu de confirmação, layout)
+- `src/tui.rs`: terminal alternativo, loop de eventos, restauração e resumo ao sair
+- `src/commands.rs`: comandos `/` comuns aos dois modos
+- `src/ui.rs`: apresentação em modo texto/`-p` (streaming, raciocínio, confirmação, uso/custo)
 - `src/usage.rs`: preços, tokens e formatação em R$
-- `src/main.rs`: CLI (modo interativo e `-p`)
+- `src/main.rs`: CLI (modo interativo em tela cheia, fallback texto e `-p`)
 
 ## Limitações conhecidas
 
-- `Ctrl+C` durante a geração encerra o processo (não há cancelamento gracioso no meio da resposta).
+- `Esc` cancela a resposta no cliente na hora, mas o pedido HTTP já enviado pode continuar sendo processado pela API; tokens já consumidos antes do cancelamento podem não aparecer no uso da sessão se a API não chegar a enviar `usage`. Por isso o custo fica marcado como `(parcial)` depois de um cancelamento.
+- `Esc` durante uma ferramenta `shell` em execução não mata o processo filho: o comando termina (respeitando o timeout) e só então o cancelamento encerra o turno.
+- No modo texto simples (sem tela cheia), a entrada é lida linha a linha, sem menus de autocompletar nem rolagem própria; `Ctrl+C` nesse modo encerra o processo em vez de limpar a linha.
 - A ferramenta `shell` não suporta comandos interativos nem mantém estado entre chamadas (cada comando roda em um shell novo).
 - Não há compactação automática de histórico: conversas muito longas podem se aproximar do limite de contexto do modelo (`/limpar` zera a sessão).
 - O custo é estimado com os preços de tabela padrão; promoções de horário, Flex e Batch não são consideradas.
 - Ainda não há ferramentas nativas da Maritaca (busca na web, execução de código no servidor etc.).
+
+## Privacidade e suporte
+
+Para informações sobre o envio à API e os arquivos locais, veja [Privacidade](PRIVACIDADE.md). Se algo não funcionar, consulte [Solução de problemas](docs/solucao-de-problemas.md).
 
 ## Licença
 

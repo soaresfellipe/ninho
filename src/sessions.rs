@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use crate::agent::SessionStats;
+use crate::client::message_text_from_output;
+use crate::sanitize::sanitize_terminal;
 
 const VERSION: u32 = 1;
 const RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -30,6 +32,10 @@ pub(crate) enum Record {
     DiscardReasoning {
         before: usize,
     },
+    Truncate {
+        len: usize,
+        stats: SessionStats,
+    },
 }
 
 pub(crate) struct SavedSession {
@@ -43,6 +49,46 @@ pub struct SessionEntry {
     path: PathBuf,
     pub updated: SystemTime,
     pub preview: String,
+}
+
+pub fn format_session_entries(entries: &[SessionEntry]) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::from("Sessões desta pasta (mais recente primeiro):");
+    for (index, entry) in entries.iter().enumerate() {
+        let _ = write!(
+            text,
+            "\n  {}. {}",
+            index + 1,
+            sanitize_terminal(&entry.preview)
+        );
+    }
+    text
+}
+
+pub fn session_choice<'a>(
+    choice: &str,
+    entries: &'a [SessionEntry],
+) -> io::Result<&'a SessionEntry> {
+    choice
+        .parse::<usize>()
+        .ok()
+        .and_then(|number| number.checked_sub(1))
+        .and_then(|index| entries.get(index))
+        .ok_or_else(|| io::Error::other("número de sessão inválido."))
+}
+
+/// Mensagens visíveis da conversa, sem argumentos de ferramentas nem blobs da API.
+pub fn conversation_messages(history: &[Value]) -> impl Iterator<Item = (bool, String)> + '_ {
+    history
+        .iter()
+        .filter_map(|item| match item["role"].as_str()? {
+            "user" => item["content"].as_str().map(|text| (true, text.to_owned())),
+            "assistant" => {
+                let text = message_text_from_output(std::slice::from_ref(item));
+                (!text.is_empty()).then_some((false, text))
+            }
+            _ => None,
+        })
 }
 
 pub struct SessionStore {
@@ -180,6 +226,13 @@ impl SessionStore {
                 }
                 Some(Record::DiscardReasoning { before }) => {
                     discard_reasoning(&mut history, before)
+                }
+                Some(Record::Truncate {
+                    len,
+                    stats: snapshot,
+                }) => {
+                    history.truncate(len);
+                    stats = snapshot;
                 }
                 None => break position,
             }
