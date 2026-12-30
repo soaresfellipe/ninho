@@ -431,6 +431,30 @@ fn message_item(text: &str) -> Value {
     })
 }
 
+#[test]
+#[ignore = "requer um terminal interativo; veja docs/qa-interativo.md"]
+fn qa_interativo() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = empty_config(&dir);
+    let server = MockServer::start(vec![(
+        200,
+        vec![("Content-Type", "text/event-stream".into())],
+        completed_sse(vec![message_item("Resposta simulada do ninho.")], 2, 3),
+    )]);
+    let status = base_command(dir.path(), &config)
+        .args(["--base-url", &server.base_url()])
+        .env("MARITACA_API_KEY", "chave-ficticia")
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env("APPDATA", dir.path())
+        .env("HOME", dir.path())
+        .env("USERPROFILE", dir.path())
+        .env("NO_PROXY", "127.0.0.1")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(server.captured().len(), 1, "Envie um prompt e use /sair");
+}
+
 fn function_call_item(call_id: &str, name: &str, args: &Value) -> Value {
     json!({
         "type": "function_call",
