@@ -470,7 +470,7 @@ fn tela_cheia_funciona_sem_relatorio_da_posicao_do_cursor() {
     let server = MockServer::start(vec![(
         200,
         vec![("Content-Type", "text/event-stream".to_string())],
-        completed_sse(vec![message_item("Resposta simulada.")], 2, 3),
+        completed_sse(vec![message_item("RespostaSimulada.")], 2, 3),
     )]);
     let mut master = -1;
     let mut slave = -1;
@@ -525,7 +525,8 @@ fn tela_cheia_funciona_sem_relatorio_da_posicao_do_cursor() {
         expect(&mut pty, &mut output, b"Digite uma tarefa")?;
         pty.write_all(b"Responda\r")?;
         expect(&mut pty, &mut output, b"\x1b[2J")?;
-        expect(&mut pty, &mut output, b"Resposta simulada.")?;
+        // O diff do terminal pode mover o cursor em vez de escrever espaços.
+        expect(&mut pty, &mut output, b"RespostaSimulada.")?;
         pty.write_all(b"\x04")?;
         expect(&mut pty, &mut output, "Sessão encerrada".as_bytes())?;
         Ok(())
