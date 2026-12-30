@@ -28,7 +28,7 @@ jobs:
           cargo doc --locked --no-deps
           printf '%s\n' '<!doctype html><html lang="pt-BR"><meta charset="utf-8"><title>Documentação Rust do ninho</title><a href="ninho/index.html">Documentação Rust do ninho</a></html>' > target/doc/index.html
           touch target/doc/.nojekyll
-      - uses: actions/upload-pages-artifact@v4
+      - uses: actions/upload-pages-artifact@v5
         if: github.event_name == 'push'
         with:
           path: target/doc
