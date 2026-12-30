@@ -1061,7 +1061,7 @@ mod tests {
         );
         assert_eq!(ui.notices.len(), 1);
         assert!(
-            ui.notices[0].contains("não está sendo salva"),
+            ui.notices[0].contains("sem persistência"),
             "{:?}",
             ui.notices
         );
