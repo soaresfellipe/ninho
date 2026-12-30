@@ -31,8 +31,6 @@ pub struct InputState {
     history: Vec<String>,
     history_index: Option<usize>,
     draft: String,
-    /// Primeira linha visual visível (rolagem vertical da caixa).
-    pub view_start: usize,
 }
 
 impl InputState {
@@ -66,7 +64,6 @@ impl InputState {
         self.text = clean;
         self.cursor = self.text.len();
         self.history_index = None;
-        self.view_start = 0;
     }
 
     /// Define texto e posição do cursor (usado ao aplicar autocompletar).
@@ -84,7 +81,6 @@ impl InputState {
         self.cursor = 0;
         self.history_index = None;
         self.draft.clear();
-        self.view_start = 0;
     }
 
     fn prev_boundary(&self, mut idx: usize) -> usize {
@@ -413,7 +409,6 @@ impl InputState {
         self.text = self.history[index].clone();
         self.cursor = self.text.len();
         self.history_index = Some(index);
-        self.view_start = 0;
     }
 
     pub fn history_prev(&mut self) -> bool {

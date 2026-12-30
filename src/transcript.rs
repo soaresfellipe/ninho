@@ -322,14 +322,19 @@ pub fn render_block(
                 {
                     let diff = diff::line_diff(&change.old, &change.new);
                     let diff_lines = render_diff_lines(&diff, 16, palette, glyphs.ellipsis());
+                    let diff_prefix = vec![Span::styled("    ", Style::default())];
+                    let diff_cont = vec![Span::styled(
+                        format!("    {} ", glyphs.continued()),
+                        Style::default().fg(palette.green_dim),
+                    )];
                     for line in diff_lines {
-                        let mut spans = vec![Span::styled("    ", Style::default())];
-                        spans.extend(line.spans);
-                        out.push(Line::from(spans));
+                        out.extend(wrap_spans(&diff_prefix, &diff_cont, &line.spans, width));
                     }
                 }
             }
-            push_blank(&mut out);
+            if !approval_pending {
+                push_blank(&mut out);
+            }
         }
         BlockKind::Notice { level, text } => {
             let clean = sanitize_terminal(text);
@@ -391,7 +396,7 @@ fn tool_header_line(
     let mut spans = vec![
         Span::styled(format!("{} ", glyphs.dot()), dot_style),
         Span::styled(
-            tool_display_name(&info.name).to_string(),
+            sanitize_terminal(tool_display_name(&info.name)),
             Style::default()
                 .fg(palette.text)
                 .add_modifier(Modifier::BOLD),
@@ -399,7 +404,6 @@ fn tool_header_line(
     ];
     let arg = sanitize_terminal(&info.arg);
     if !arg.trim().is_empty() {
-        let _ = str_width(&arg);
         spans.push(Span::styled("(", palette.muted()));
         spans.push(Span::styled(arg, palette.muted()));
         spans.push(Span::styled(")", palette.muted()));
@@ -439,128 +443,111 @@ fn render_preview(
     out
 }
 
-/// Caixa de boas-vindas exibida no topo da conversa ao abrir o ninho.
+/// Cabeçalho compacto exibido no topo da conversa ao abrir o ninho: caixa
+/// pequena com nome, versão, modelo/esforço, pasta e uma única dica (`/ajuda`
+/// concentra comandos, atalhos e política de acesso).
 pub fn render_welcome(
     info: &WelcomeInfo,
     width: usize,
     palette: &Palette,
     glyphs: Glyphs,
 ) -> Vec<Line<'static>> {
-    let box_w = width.clamp(24, 78);
-    let inner = box_w - 2;
-    let content_w = inner.saturating_sub(2); // 1 coluna de padding de cada lado
-    let border = glyphs.border_set();
+    let version = sanitize_terminal(&info.version);
+    let model = sanitize_terminal(&info.model);
+    let effort = info.effort.as_deref().map(sanitize_terminal);
+    let cwd = sanitize_terminal(&info.cwd);
 
-    let mut body: Vec<Line<'static>> = Vec::new();
-    // Título.
-    let title = vec![
+    let title_prefix = vec![Span::styled(format!("{} ", glyphs.star()), palette.green())];
+    let title_content = vec![
         Span::styled("ninho", palette.primary()),
-        Span::styled(
-            format!(
-                "  · agente de código para modelos Maritaca AI · v{}",
-                info.version
-            ),
-            palette.muted(),
-        ),
+        Span::styled(format!(" · v{version}"), palette.muted()),
     ];
-    body.push(Line::from(title));
-    body.push(Line::default());
-    // Modelo e esforço.
-    let mut model_spans = vec![
-        Span::styled("Modelo  ", palette.muted()),
-        Span::styled(info.model.clone(), palette.primary()),
-    ];
-    if let Some(effort) = &info.effort {
-        model_spans.push(Span::styled(" · esforço ", palette.muted()));
-        model_spans.push(Span::styled(effort.clone(), palette.accent()));
+    let model_prefix = spans_of("modelo ", palette.muted());
+    let mut model_content = vec![Span::styled(model, palette.primary())];
+    if let Some(effort) = effort {
+        model_content.push(Span::styled(" · esforço ", palette.muted()));
+        model_content.push(Span::styled(effort, palette.accent()));
     }
     if info.show_reasoning {
-        model_spans.push(Span::styled(" · raciocínio visível", palette.muted()));
+        model_content.push(Span::styled(" · raciocínio visível", palette.muted()));
     }
-    body.push(Line::from(model_spans));
-    // Pasta.
-    body.push(Line::from(vec![
-        Span::styled("Pasta   ", palette.muted()),
-        Span::styled(info.cwd.clone(), Style::default().fg(palette.text)),
-    ]));
-    // Acesso.
-    let access = if info.auto_approve {
-        Span::styled("tudo liberado nesta sessão (-y / /auto)", palette.accent())
-    } else {
-        Span::styled(
-            "pede confirmação para write, edit, shell e caminhos fora do projeto",
-            Style::default().fg(palette.text),
-        )
-    };
-    body.push(Line::from(vec![
-        Span::styled("Acesso  ", palette.muted()),
-        access,
-    ]));
-    body.push(Line::default());
-    // Dicas.
-    body.push(Line::from(Span::styled("Dicas", palette.accent())));
-    let arrow = glyphs.prompt();
-    let tips = [
-        format!("{arrow} Digite uma tarefa e Enter envia; Ctrl+J ou \\ + Enter quebra a linha"),
-        format!("{arrow} / mostra os comandos; @ cita arquivos do projeto"),
-        format!("{arrow} Esc cancela a resposta em andamento; Ctrl+C duas vezes encerra"),
-        format!("{arrow} PageUp/PageDown ou a roda do mouse rolam a conversa; End volta ao fim"),
+    let folder_prefix = spans_of("pasta  ", palette.muted());
+    let folder_content = vec![Span::styled(cwd, Style::default().fg(palette.text))];
+    let tip_prefix = vec![Span::styled(
+        format!("{} ", glyphs.prompt()),
+        palette.accent(),
+    )];
+    let tip_content = vec![
+        Span::styled("/ajuda", palette.accent()),
+        Span::styled(" para atalhos", palette.muted()),
     ];
-    for tip in tips {
-        body.push(Line::from(vec![
-            Span::styled(format!("{arrow} "), palette.green()),
-            Span::styled(tip[arrow.len()..].trim_start().to_string(), palette.muted()),
-        ]));
+
+    let box_w = width.min(64);
+    if box_w < 16 {
+        let combined = [
+            (title_prefix.clone(), title_content),
+            (model_prefix.clone(), model_content),
+            (folder_prefix.clone(), folder_content),
+            (tip_prefix.clone(), tip_content),
+        ];
+        let mut out = Vec::new();
+        for (prefix, content) in combined {
+            let mut spans = prefix;
+            spans.extend(content);
+            out.extend(wrap_spans(&[], &[], &spans, width.max(1)));
+        }
+        out.push(Line::default());
+        return out;
     }
 
-    // Quebra o conteúdo na largura interna e desenha a caixa.
+    let inner = box_w - 2;
+    let content_w = inner.saturating_sub(2).max(1); // 1 coluna de padding de cada lado
     let mut wrapped: Vec<Line<'static>> = Vec::new();
-    for line in body {
-        if line.spans.is_empty() {
-            wrapped.push(Line::default());
-            continue;
-        }
-        // Preserva o alinhamento dos rótulos ("Modelo  ") quebrando só o texto.
-        let spans: Vec<Span<'static>> = line.spans;
-        let prefix_end = spans.first().map(|s| s.content.len()).unwrap_or(0);
-        if spans[0].content.ends_with("  ") && spans.len() > 1 && prefix_end <= 12 {
-            let prefix = vec![spans[0].clone()];
-            let cont = spans_of(&" ".repeat(str_width(&spans[0].content)), Style::default());
-            wrapped.extend(wrap_spans(&prefix, &cont, &spans[1..], content_w));
-        } else {
-            let prefix: Vec<Span<'static>> = if spans[0].content.starts_with(arrow) {
-                vec![Span::styled(format!("{arrow} "), palette.green())]
-            } else {
-                Vec::new()
-            };
-            if prefix.is_empty() {
-                wrapped.extend(wrap_spans(&[], &[], &spans, content_w));
-            } else {
-                let cont = spans_of("  ", Style::default());
-                wrapped.extend(wrap_spans(&prefix, &cont, &spans[1..], content_w));
-            }
-        }
-    }
+    wrapped.extend(wrap_spans(
+        &title_prefix,
+        &spans_of("  ", Style::default()),
+        &title_content,
+        content_w,
+    ));
+    wrapped.extend(wrap_spans(
+        &model_prefix,
+        &spans_of("       ", Style::default()),
+        &model_content,
+        content_w,
+    ));
+    wrapped.extend(wrap_spans(
+        &folder_prefix,
+        &spans_of("       ", Style::default()),
+        &folder_content,
+        content_w,
+    ));
+    wrapped.extend(wrap_spans(
+        &tip_prefix,
+        &spans_of("  ", Style::default()),
+        &tip_content,
+        content_w,
+    ));
 
-    let mut out: Vec<Line<'static>> = Vec::new();
+    let border = glyphs.border_set();
     let h = |n: usize| glyphs.rule().repeat(n);
+    let mut out: Vec<Line<'static>> = Vec::new();
     out.push(Line::from(Span::styled(
         format!("{}{}{}", border.top_left, h(inner), border.top_right),
         palette.green(),
     )));
     for line in wrapped {
+        let used = spans_width(&line.spans);
+        let pad = content_w.saturating_sub(used);
         let mut spans = vec![Span::styled(
             format!("{} ", border.vertical_left),
             palette.green(),
         )];
         spans.extend(line.spans);
-        let used = spans_width(&spans);
-        let pad = inner.saturating_sub(used).saturating_sub(1);
         if pad > 0 {
             spans.push(Span::styled(" ".repeat(pad), Style::default()));
         }
         spans.push(Span::styled(
-            border.vertical_right.to_string(),
+            format!(" {}", border.vertical_right),
             palette.green(),
         ));
         out.push(Line::from(spans));
@@ -620,7 +607,7 @@ mod tests {
     }
 
     #[test]
-    fn boas_vindas_tem_caixa_modelo_pasta_dicas_e_versao() {
+    fn boas_vindas_tem_cabecalho_compacto_modelo_pasta_dica_e_versao() {
         let p = palette();
         let g = Glyphs::new(true);
         let lines = render_welcome(&welcome(), 80, &p, g);
@@ -633,22 +620,67 @@ mod tests {
         assert!(
             texts
                 .iter()
-                .any(|t| t.contains("ninho") && t.contains("v0.1.0"))
+                .any(|t| t.contains("✻ ninho") && t.contains("v0.1.0")),
+            "{texts:?}"
         );
         assert!(
             texts
                 .iter()
-                .any(|t| t.contains("Modelo") && t.contains("S5") && t.contains("xhigh"))
+                .any(|t| t.contains("modelo S5") && t.contains("esforço xhigh")),
+            "{texts:?}"
         );
         assert!(texts.iter().any(|t| t.contains("C:\\dev\\projeto")));
-        assert!(texts.iter().any(|t| t.contains("pede confirmação")));
-        assert!(texts.iter().any(|t| t.contains("/ mostra os comandos")));
-        assert!(texts.iter().any(|t| t.contains("Esc cancela")));
+        assert!(texts.iter().any(|t| t.contains("/ajuda")));
+        // A política de acesso e os atalhos completos ficam em /ajuda, não no cabeçalho.
+        assert!(!texts.iter().any(|t| t.contains("Dicas")), "{texts:?}");
+        assert!(
+            !texts.iter().any(|t| t.contains("pede confirmação")),
+            "{texts:?}"
+        );
         let last_border = texts.iter().rev().find(|t| !t.trim().is_empty()).unwrap();
         assert!(last_border.starts_with("╰") && last_border.ends_with("╯"));
         // Largura da caixa respeita o terminal.
         for t in &texts {
             assert!(str_width(t) <= 80, "linha larga demais: {t:?}");
+        }
+        assert!(
+            texts.iter().filter(|t| !t.trim().is_empty()).count() <= 6,
+            "cabeçalho deveria ser compacto: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn boas_vindas_tem_todas_as_linhas_na_mesma_largura_e_bordas_alinhadas() {
+        let p = palette();
+        let g = Glyphs::new(true);
+        for width in [100usize, 80, 64, 50, 34, 20] {
+            let lines = render_welcome(&welcome(), width, &p, g);
+            let box_lines: Vec<String> = lines
+                .iter()
+                .map(|l| l.text().to_string())
+                .filter(|t| !t.trim().is_empty())
+                .collect();
+            let expected = width.min(64);
+            assert!(box_lines.len() >= 4, "largura {width}: {box_lines:?}");
+            for text in &box_lines {
+                assert_eq!(str_width(text), expected, "largura {width}: {text:?}");
+            }
+            let top = &box_lines[0];
+            let bottom = box_lines.last().unwrap();
+            assert!(top.starts_with('╭') && top.ends_with('╮'), "{top:?}");
+            assert!(
+                bottom.starts_with('╰') && bottom.ends_with('╯'),
+                "{bottom:?}"
+            );
+            let right_col = str_width(top) - 1;
+            for text in &box_lines[1..box_lines.len() - 1] {
+                let chars: Vec<char> = text.chars().collect();
+                assert_eq!(chars[0], '│', "{text:?}");
+                assert_eq!(chars[chars.len() - 1], '│', "{text:?}");
+                assert_eq!(str_width(text) - 1, right_col, "{text:?}");
+            }
+            let right_border_col = top.chars().count() - 1;
+            assert_eq!(str_width(top) - 1, right_border_col);
         }
     }
 
@@ -665,7 +697,8 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(joined.contains("S5"));
-        assert!(joined.contains("Dicas"));
+        assert!(joined.contains("/ajuda"));
+        assert!(joined.contains("atalhos"));
     }
 
     #[test]
@@ -675,6 +708,89 @@ mod tests {
         let first = lines[0].text().to_string();
         assert!(first.starts_with('+') && first.ends_with('+'), "{first}");
         assert!(first.contains("--"));
+        let joined: String = lines
+            .iter()
+            .map(|l| l.text().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("* ninho"), "{joined}");
+        assert!(joined.contains("> /ajuda"), "{joined}");
+    }
+
+    #[test]
+    fn metadados_da_tui_sao_sanitizados() {
+        let p = palette();
+        let g = Glyphs::new(true);
+        let mut dirty = welcome();
+        dirty.version = "0.1.0\x1b]0;versao\x07".to_string();
+        dirty.model = "S5\x1b]0;modelo\x07".to_string();
+        dirty.effort = Some("high\x1b[31m".to_string());
+        dirty.cwd = "C:\\dev\\\x1b]0;pasta\x07projeto".to_string();
+        let lines = render_welcome(&dirty, 80, &p, g);
+        let joined: String = lines
+            .iter()
+            .map(|l| l.text().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!joined.contains('\x1b'), "{joined:?}");
+        assert!(!joined.contains("]0;"), "{joined:?}");
+        assert!(joined.contains("C:\\dev\\projeto"), "{joined}");
+        assert!(joined.contains("S5") && joined.contains("high"), "{joined}");
+
+        let info = ToolCallInfo {
+            name: "estranha\x1b]0;ferramenta\x07".to_string(),
+            description: "estranha".to_string(),
+            arg: "a.txt".to_string(),
+            change: None,
+        };
+        let kind = BlockKind::Tool {
+            info,
+            preview: None,
+            decision: None,
+            outcome: None,
+            approval_pending: false,
+        };
+        let lines = render_block(&kind, 80, &p, g);
+        let header = lines[0].text();
+        assert!(!header.contains('\x1b'), "{header:?}");
+        assert!(header.contains("estranha"), "{header:?}");
+    }
+
+    #[test]
+    fn diff_longo_quebra_com_marcador_de_continuacao_em_janela_estreita() {
+        let p = palette();
+        let info = ToolCallInfo {
+            name: "edit".to_string(),
+            description: "edit src/main.rs".to_string(),
+            arg: "src/main.rs".to_string(),
+            change: Some(crate::tools::FileChange {
+                path: "src/main.rs".to_string(),
+                old: "fn main() {}".to_string(),
+                new:
+                    "let mensagem = \"uma frase bem longa para testar a quebra de linha no diff\";"
+                        .to_string(),
+            }),
+        };
+        let kind = BlockKind::Tool {
+            info,
+            preview: None,
+            decision: None,
+            outcome: Some(ToolOutcome::ok("Arquivo editado: src/main.rs.")),
+            approval_pending: false,
+        };
+        let width = 34;
+        let lines = render_block(&kind, width, &p, Glyphs::new(true));
+        let texts: Vec<String> = lines.iter().map(|l| l.text().to_string()).collect();
+        for line in &texts {
+            assert!(str_width(line) <= width, "{line:?}");
+        }
+        let joined = texts.join("\n");
+        assert!(joined.contains("let mensagem"), "{joined}");
+        assert!(joined.contains("quebra de linha no diff"), "{joined}");
+        assert!(
+            texts.iter().any(|t| t.starts_with("    ↳ ")),
+            "faltou marcador de continuação: {texts:?}"
+        );
     }
 
     #[test]

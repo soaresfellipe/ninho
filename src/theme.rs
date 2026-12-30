@@ -215,6 +215,14 @@ impl Glyphs {
         if self.unicode { "●" } else { "*" }
     }
 
+    pub fn star(&self) -> &'static str {
+        if self.unicode { "✻" } else { "*" }
+    }
+
+    pub fn continued(&self) -> &'static str {
+        if self.unicode { "↳" } else { ">" }
+    }
+
     pub fn branch(&self) -> &'static str {
         if self.unicode { "⎿" } else { ">" }
     }
@@ -368,6 +376,10 @@ mod tests {
         let a = Glyphs::new(false);
         assert_eq!(u.dot(), "●");
         assert_eq!(a.dot(), "*");
+        assert_eq!(u.star(), "✻");
+        assert_eq!(a.star(), "*");
+        assert_eq!(u.continued(), "↳");
+        assert_eq!(a.continued(), ">");
         assert_eq!(u.branch(), "⎿");
         assert_eq!(a.branch(), ">");
         assert_eq!(u.prompt(), "›");

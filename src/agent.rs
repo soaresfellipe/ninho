@@ -55,12 +55,18 @@ pub trait Ui {
     fn on_incomplete(&mut self);
 }
 
+/// Complemento usado em `/custo` e no resumo ao sair quando o custo é parcial.
+pub const PARTIAL_COST_NOTE: &str = " (parcial: cancelamento ou modelo sem preço)";
+
 #[derive(Debug, Clone, Default)]
 pub struct SessionStats {
     pub usage: TokenUsage,
     pub cost_brl: f64,
-    /// `false` quando algum modelo usado não tem preço conhecido (custo parcial).
+    /// `false` quando algum modelo usado não tem preço conhecido ou quando um
+    /// turno foi cancelado após a requisição começar (a API pode ter cobrado
+    /// tokens que não chegaram a ser contabilizados).
     pub cost_known: bool,
+    /// Conta só respostas concluídas; tentativas canceladas não entram aqui.
     pub requests: u32,
 }
 
@@ -254,6 +260,7 @@ impl Agent {
         user_input: &str,
         ui: &mut dyn Ui,
     ) -> Result<TurnResult, AgentError> {
+        let history_start = self.history.len();
         self.history
             .push(json!({"role": "user", "content": user_input}));
         let mut turn_usage = TokenUsage::default();
@@ -261,6 +268,7 @@ impl Agent {
         for iteration in 0..self.config.max_iterations {
             let request = self.build_request();
             let cancel = ui.on_request_start();
+            let already_cancelled = cancel.is_cancelled();
             let result = {
                 let mut on_event = |ev: StreamEvent<'_>| match ev {
                     StreamEvent::TextDelta(text) => ui.on_text_delta(text),
@@ -272,7 +280,16 @@ impl Agent {
             ui.on_step_end();
             let completion = match result {
                 Ok(c) => c,
-                Err(ClientError::Cancelled) => return Err(AgentError::Cancelled),
+                Err(ClientError::Cancelled) => {
+                    // O turno cancelado sai inteiro do histórico (mensagem do
+                    // usuário, chamadas e saídas de ferramentas já concluídas)
+                    // para não ser reenviado como contexto no próximo pedido.
+                    self.history.truncate(history_start);
+                    if !already_cancelled {
+                        self.stats.cost_known = false;
+                    }
+                    return Err(AgentError::Cancelled);
+                }
                 Err(e) => return Err(AgentError::Client(e)),
             };
             if completion.incomplete {
@@ -1408,8 +1425,9 @@ mod tests {
                 on_event: &mut dyn FnMut(StreamEvent<'_>),
                 cancel: &CancelToken,
             ) -> Result<Completion, ClientError> {
+                let result = self.stream_response(request, on_event);
                 *self.saw_cancelled.lock().unwrap() = cancel.is_cancelled();
-                self.stream_response(request, on_event)
+                result
             }
         }
         struct CancellingUi {
@@ -1423,12 +1441,12 @@ mod tests {
             }
             fn on_request_start(&mut self) -> CancelToken {
                 let token = CancelToken::new();
-                token.cancel();
                 self.token = Some(token.clone());
                 token
             }
             fn on_text_delta(&mut self, text: &str) {
                 self.text.push_str(text);
+                self.token.as_ref().unwrap().cancel();
             }
             fn on_reasoning_delta(&mut self, _text: &str) {}
             fn on_step_end(&mut self) {
@@ -1482,9 +1500,61 @@ mod tests {
         assert!(*client.saw_cancelled.lock().unwrap());
         assert_eq!(ui.text, "parcial");
         assert_eq!(ui.step_ends, 1);
-        // A mensagem do usuário permanece no histórico; nada da resposta parcial entra.
-        assert_eq!(agent.history().len(), 1);
-        assert_eq!(agent.history()[0]["content"], "faça algo longo");
+        // O turno cancelado sai inteiro do histórico (inclusive a mensagem do
+        // usuário); tentativas canceladas não contam em `requests`, mas o custo
+        // vira parcial porque a API pode ter cobrado os tokens parciais.
+        assert!(agent.history().is_empty());
         assert_eq!(agent.stats().requests, 0);
+        assert!(!agent.stats().cost_known);
+    }
+
+    #[test]
+    fn cancelamento_descarta_turno_inteiro_e_segunda_requisicao_nao_reenvia() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "conteúdo").unwrap();
+        let client = std::sync::Arc::new(ScriptedClient::new(vec![
+            Ok(call_completion(
+                vec![("call_1", "read", "{\"path\":\"a.txt\"}")],
+                false,
+            )),
+            Err(ClientError::Cancelled),
+            Ok(message_completion("Segunda resposta.", 100, 50)),
+        ]));
+        struct Shared(std::sync::Arc<ScriptedClient>);
+        impl LlmClient for Shared {
+            fn stream_response(
+                &self,
+                r: &ResponsesRequest,
+                ev: &mut dyn FnMut(StreamEvent<'_>),
+            ) -> Result<Completion, ClientError> {
+                self.0.stream_response(r, ev)
+            }
+        }
+        let mut agent = Agent::new(Box::new(Shared(client.clone())), agent_config(dir.path()));
+        let mut ui = TestUi::new(true);
+        let err = agent.run_turn("faça algo longo", &mut ui).unwrap_err();
+        assert!(matches!(err, AgentError::Cancelled), "{err:?}");
+        // A leitura chegou a rodar (function_call + output), mas o turno inteiro
+        // foi descartado do histórico. A única resposta concluída (a que pediu a
+        // ferramenta) continua contada em `requests`; a tentativa cancelada não.
+        assert!(agent.history().is_empty(), "{:?}", agent.history());
+        assert_eq!(agent.stats().requests, 1);
+        assert!(!agent.stats().cost_known);
+        assert!(!ui.tool_results.is_empty());
+
+        let turn = agent.run_turn("segunda pergunta", &mut ui).unwrap();
+        assert_eq!(turn.text, "Segunda resposta.");
+        let requests = client.requests();
+        assert_eq!(requests.len(), 3);
+        let second = &requests[2];
+        assert_eq!(second.input.len(), 1, "{:?}", second.input);
+        assert_eq!(second.input[0]["role"], "user");
+        assert_eq!(second.input[0]["content"], "segunda pergunta");
+        assert_eq!(agent.stats().requests, 2);
+        assert_eq!(agent.stats().usage.input_tokens, 200);
+        assert!(
+            !agent.stats().cost_known,
+            "custo segue parcial depois do cancelamento"
+        );
     }
 }

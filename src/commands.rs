@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use crate::agent::Agent;
+use crate::agent::{Agent, PARTIAL_COST_NOTE};
 use crate::config::ReasoningEffort;
 use crate::usage::{format_brl, format_int};
 
@@ -20,10 +20,17 @@ Comandos:
   /limpar             apaga a conversa e as estatísticas da sessão
   /sair               encerra o ninho
 
+Acesso:
+  • write, edit, shell e caminhos fora do projeto pedem confirmação antes de rodar:
+    Sim (uma vez), Sim, liberar nesta sessão ou Não. A prévia mostra o diff ou o comando.
+  • -y, --auto ou /auto liberam tudo nesta sessão; /auto desliga de novo.
+  • Caminhos fora do projeto aparecem com aviso explícito na prévia de confirmação.
+
 Teclado:
   • Enter envia; Ctrl+J, Alt+Enter, Shift+Enter ou \\ + Enter quebram a linha.
   • ↑/↓ percorrem o histórico quando a entrada tem uma linha só; com várias, movem o cursor.
   • Tab aceita o autocompletar de / comandos e @ arquivos; ↑/↓ escolhem na lista; Esc fecha.
+  • Com o menu / aberto no meio de um texto, Enter completa o comando sem enviar nem apagar o resto.
   • Esc cancela a resposta em andamento; Ctrl+C limpa a linha e, duas vezes seguidas, encerra.
   • Ctrl+D com a entrada vazia encerra. PageUp/PageDown e a roda do mouse rolam a conversa; End volta ao fim.
   • Para copiar texto no Windows Terminal: Shift + arrastar; ou use /mouse para desligar a captura do mouse e arrastar normalmente.";
@@ -231,7 +238,12 @@ pub fn format_session_stats(agent: &Agent, _cwd: &Path) -> String {
         }
     );
     if usage.total_tokens() == 0 {
-        tokens = "nenhum token usado ainda".to_string();
+        tokens = if stats.cost_known {
+            "nenhum token usado ainda"
+        } else {
+            "nenhum token contabilizado"
+        }
+        .to_string();
     }
     format!(
         "Sessão atual\n  Modelo: {} (raciocínio: {})\n  Requisições ao modelo: {}\n  Tokens: {}\n  Custo estimado: {}{}",
@@ -243,7 +255,7 @@ pub fn format_session_stats(agent: &Agent, _cwd: &Path) -> String {
         if stats.cost_known {
             ""
         } else {
-            " (parcial: modelo sem preço tabelado)"
+            PARTIAL_COST_NOTE
         }
     )
 }
@@ -258,7 +270,7 @@ pub fn format_session_summary(agent: &Agent) -> String {
 /// (usado ao sair sem depender do agente, que pode estar ocupado numa thread).
 pub fn format_session_summary_from(stats: &crate::agent::SessionStats) -> String {
     let usage = &stats.usage;
-    if stats.requests == 0 && usage.total_tokens() == 0 {
+    if stats.cost_known && stats.requests == 0 && usage.total_tokens() == 0 {
         return "Sessão encerrada · nenhum token usado.".to_string();
     }
     let tokens = format!(
@@ -280,7 +292,7 @@ pub fn format_session_summary_from(stats: &crate::agent::SessionStats) -> String
         if stats.cost_known {
             ""
         } else {
-            " (parcial: modelo sem preço tabelado)"
+            PARTIAL_COST_NOTE
         }
     )
 }
@@ -291,6 +303,18 @@ mod tests {
     use crate::agent::{AgentConfig, ScriptedClient};
     use std::path::PathBuf;
     use std::time::Duration;
+
+    #[test]
+    fn resumo_de_cancelamento_sem_usage_mostra_custo_parcial() {
+        let summary = format_session_summary_from(&crate::agent::SessionStats {
+            cost_known: false,
+            ..crate::agent::SessionStats::new()
+        });
+        assert!(
+            summary.contains("0 respostas") && summary.contains("parcial"),
+            "{summary}"
+        );
+    }
 
     fn agent(model: &str) -> Agent {
         let cwd = PathBuf::from(".");
@@ -332,6 +356,19 @@ mod tests {
         let help = execute_command("/ajuda", &mut a, Path::new("."), None);
         assert!(help.messages[0].text.contains("/mouse"));
         assert!(help.messages[0].text.contains("Shift + arrastar"));
+        assert!(
+            help.messages[0].text.contains("Acesso:"),
+            "{}",
+            help.messages[0].text
+        );
+        assert!(
+            help.messages[0]
+                .text
+                .contains("caminhos fora do projeto pedem confirmação"),
+            "{}",
+            help.messages[0].text
+        );
+        assert!(help.messages[0].text.contains("--auto"));
         let cleared = execute_command("/limpar", &mut a, Path::new("."), None);
         assert!(cleared.cleared);
         let unknown = execute_command("/nada", &mut a, Path::new("."), None);

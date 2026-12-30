@@ -163,11 +163,6 @@ fn interactive(agent: Agent, env: &dyn Fn(&str) -> Option<String>, cwd: &Path) -
 fn interactive_text(mut agent: Agent, cwd: &Path, stdin_tty: bool) -> ExitCode {
     let mut ui = TerminalUi::interactive(agent.config().show_reasoning);
     print_banner(&mut ui, &agent, cwd);
-    if let Some(path) = config::history_path(&|k| std::env::var(k).ok())
-        && let Some(parent) = path.parent()
-    {
-        let _ = std::fs::create_dir_all(parent);
-    }
     if !stdin_tty {
         ui.set_interactive(false);
         ui.set_can_prompt(false);

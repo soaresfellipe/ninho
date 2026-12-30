@@ -513,9 +513,6 @@ fn read_success_response(
             message: describe_transport_error(&e),
             retries: 0,
         })?;
-        if cancel.is_some_and(CancelToken::is_cancelled) {
-            return Err(ClientError::Cancelled);
-        }
         let value: Value = serde_json::from_str(&text)
             .map_err(|e| ClientError::Protocol(format!("JSON inválido na resposta: {e}")))?;
         let mut state = StreamState::default();
@@ -560,13 +557,19 @@ fn read_success_response(
             data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
         }
     }
-    if cancel.is_some_and(CancelToken::is_cancelled) {
-        return Err(ClientError::Cancelled);
-    }
     if !data_lines.is_empty() && !state.done {
         let data = data_lines.join("\n");
         let name = std::mem::take(&mut event_name);
         state.handle_sse_event(&name, &data, on_event)?;
+    }
+    // Se `response.completed` já chegou, a resposta está completa: um Esc que
+    // chegue nesse instante (inclusive durante o callback do último evento) não
+    // deve descartar texto e uso que já foram recebidos.
+    if state.done && state.completed {
+        return state.finish();
+    }
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(ClientError::Cancelled);
     }
     state.finish()
 }
@@ -646,15 +649,25 @@ impl LlmClient for MaritacaClient {
             match rx.recv_timeout(Duration::from_millis(25)) {
                 Ok(Msg::Text(text)) => on_event(StreamEvent::TextDelta(&text)),
                 Ok(Msg::Reasoning(text)) => on_event(StreamEvent::ReasoningDelta(&text)),
-                Ok(Msg::Done(result)) => {
-                    if cancel.is_cancelled() {
-                        return Err(ClientError::Cancelled);
-                    }
-                    return result;
-                }
+                Ok(Msg::Done(result)) => return result,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if cancel.is_cancelled() {
-                        return Err(ClientError::Cancelled);
+                        // Antes de desistir, entrega uma resposta que já tenha
+                        // chegado completa na fila.
+                        loop {
+                            match rx.try_recv() {
+                                Ok(Msg::Text(text)) => {
+                                    on_event(StreamEvent::TextDelta(&text));
+                                }
+                                Ok(Msg::Reasoning(text)) => {
+                                    on_event(StreamEvent::ReasoningDelta(&text));
+                                }
+                                Ok(Msg::Done(result)) => return result,
+                                Err(
+                                    mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected,
+                                ) => return Err(ClientError::Cancelled),
+                            }
+                        }
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -1565,5 +1578,38 @@ mod tests {
             ClientError::Cancelled.to_string(),
             "Resposta cancelada pelo usuário."
         );
+    }
+
+    #[test]
+    fn resposta_completa_nao_vira_cancelada_mesmo_com_token_acionado() {
+        let sse = sse_body(&[(
+            "response.completed",
+            r#"{"type":"response.completed","response":{"id":"resp_c","output":[{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"Pronto"}]}],"usage":{"input_tokens":5,"output_tokens":2}}}"#,
+        )]);
+        let server = MockServer::start(vec![(
+            200,
+            vec![("Content-Type", "text/event-stream".to_string())],
+            sse,
+        )]);
+        let client = fast_client(&server.base_url());
+        let cancel = CancelToken::new();
+        let cancel_cb = cancel.clone();
+        // Cancela durante o callback do último evento (quando response.completed
+        // já foi processado): a resposta completa deve ser entregue, não descartada.
+        let completion = client
+            .stream_response_cancellable(
+                &sample_request(),
+                &mut |ev| {
+                    if let StreamEvent::TextDelta(_) = ev {
+                        cancel_cb.cancel();
+                    }
+                },
+                &cancel,
+            )
+            .unwrap();
+        assert!(cancel.is_cancelled());
+        assert_eq!(completion.text, "Pronto");
+        assert_eq!(completion.usage.input_tokens, 5);
+        assert_eq!(completion.usage.output_tokens, 2);
     }
 }

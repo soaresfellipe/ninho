@@ -114,10 +114,12 @@ pub struct App {
 
 pub fn welcome_from_agent(agent: &Agent, cwd: &Path) -> WelcomeInfo {
     WelcomeInfo {
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        model: agent.config().model.clone(),
-        effort: agent.effective_effort().map(|e| e.as_str().to_string()),
-        cwd: cwd.display().to_string(),
+        version: sanitize_terminal(env!("CARGO_PKG_VERSION")),
+        model: sanitize_terminal(&agent.config().model),
+        effort: agent
+            .effective_effort()
+            .map(|e| sanitize_terminal(e.as_str())),
+        cwd: sanitize_terminal(&cwd.display().to_string()),
         auto_approve: agent.auto_approve(),
         show_reasoning: agent.config().show_reasoning,
     }
@@ -693,11 +695,17 @@ impl App {
                 MenuItem::Command {
                     name, takes_args, ..
                 } => {
-                    if takes_args {
+                    // Só executa direto quando o comando é a entrada inteira. No
+                    // meio de uma frase, Enter apenas aceita o autocompletar,
+                    // preservando o texto e sem executar nada.
+                    let whole_input =
+                        menu.trigger.start == 0 && menu.trigger.end == self.input.text().len();
+                    if takes_args || !whole_input {
+                        let replacement = if takes_args { format!("{name} ") } else { name };
                         let (text, cursor) = complete::apply_completion(
                             self.input.text(),
                             &menu.trigger,
-                            &format!("{name} "),
+                            &replacement,
                         );
                         self.set_input(&text, cursor);
                         self.menu = None;
@@ -919,11 +927,23 @@ impl App {
 
         let mut cursor = None;
         if self.dialog.is_some() {
-            let dialog_h = 7u16.min(inner.height.saturating_sub(1)).max(3);
-            let split =
-                Layout::vertical([Constraint::Min(1), Constraint::Length(dialog_h)]).split(inner);
+            // Um respiro em branco entre a conversa e o diálogo; em janelas
+            // baixas o diálogo encolhe (sem a linha de dica) para que a prévia
+            // continue visível acima dele.
+            let gap_h: u16 = if inner.height >= 8 { 1 } else { 0 };
+            let desired = if inner.height >= 16 { 7 } else { 5 };
+            let dialog_h = desired
+                .min(inner.height.saturating_sub(gap_h + 1))
+                .max(3)
+                .min(inner.height);
+            let split = Layout::vertical([
+                Constraint::Min(1),
+                Constraint::Length(gap_h),
+                Constraint::Length(dialog_h),
+            ])
+            .split(inner);
             let conv_rect = split[0];
-            let dialog_rect = split[1];
+            let dialog_rect = split[2];
             self.render_conversation(conv_rect, buf);
             if let Some(dialog) = &self.dialog {
                 render_dialog(dialog, dialog_rect, buf, &self.palette, self.glyphs);
@@ -1071,35 +1091,72 @@ impl App {
         }
         let p = &self.palette;
         let g = self.glyphs;
-        let mut left: Vec<Span<'static>> = vec![Span::styled(" ", Style::default())];
-        left.push(Span::styled(self.welcome.model.clone(), p.primary()));
+        // Ordem visual: modelo, esforço, tokens, custo, acesso. Em janela
+        // estreita entram primeiro modelo e custo; depois tokens e acesso (com
+        // rótulo curto antes de sumir); esforço é o primeiro a sair.
+        let mut segments: Vec<FooterSegment> = vec![
+            FooterSegment {
+                priority: 0,
+                order: 0,
+                variants: vec![vec![
+                    Span::styled(" ", Style::default()),
+                    Span::styled(sanitize_terminal(&self.welcome.model), p.primary()),
+                ]],
+            },
+            FooterSegment {
+                priority: 1,
+                order: 2,
+                variants: vec![vec![Span::styled(
+                    format!(
+                        " · {} tokens",
+                        format_int(self.session.usage.total_tokens())
+                    ),
+                    p.muted(),
+                )]],
+            },
+        ];
         if let Some(effort) = &self.welcome.effort {
-            left.push(Span::styled(" · esforço ", p.muted()));
-            left.push(Span::styled(effort.clone(), p.accent()));
+            segments.push(FooterSegment {
+                priority: 3,
+                order: 1,
+                variants: vec![vec![
+                    Span::styled(" · esforço ", p.muted()),
+                    Span::styled(sanitize_terminal(effort), p.accent()),
+                ]],
+            });
         }
-        left.push(Span::styled(
-            format!(
-                " · {} tokens",
-                format_int(self.session.usage.total_tokens())
-            ),
-            p.muted(),
-        ));
-        left.push(Span::styled(
+        let mut cost = vec![Span::styled(
             format!(" · {}", format_brl(self.session.cost_brl)),
             p.muted(),
-        ));
+        )];
         if !self.session.cost_known {
-            left.push(Span::styled(" (parcial)", p.muted()));
+            cost.push(Span::styled(" (parcial)", p.muted()));
         }
-        if self.welcome.auto_approve {
-            left.push(Span::styled(" · auto ligado", p.accent()));
+        segments.push(FooterSegment {
+            priority: 0,
+            order: 3,
+            variants: vec![cost],
+        });
+        let access = if self.welcome.auto_approve {
+            vec![
+                vec![Span::styled(" · auto ligado", p.accent())],
+                vec![Span::styled(" · auto", p.accent())],
+            ]
         } else {
-            left.push(Span::styled(" · confirmações ligadas", p.muted()));
-        }
+            vec![
+                vec![Span::styled(" · confirmações ligadas", p.muted())],
+                vec![Span::styled(" · confirmações", p.muted())],
+            ]
+        };
+        segments.push(FooterSegment {
+            priority: 2,
+            order: 4,
+            variants: access,
+        });
 
         // Com o diálogo aberto, as dicas já aparecem dentro da caixa; o rodapé
         // fica só com o estado da sessão.
-        let right: Option<Vec<Span<'static>>> = if self.dialog.is_some() {
+        let mut right: Option<Vec<Span<'static>>> = if self.dialog.is_some() {
             None
         } else if let Some(turn) = &self.active_turn {
             let secs = turn.started.elapsed().as_secs();
@@ -1127,34 +1184,80 @@ impl App {
         };
 
         let area_w = area.width as usize;
+        let must_w: usize = segments
+            .iter()
+            .filter(|s| s.priority == 0)
+            .map(|s| spans_width(&s.variants[0]))
+            .sum();
+        if let Some(r) = &right {
+            let rw = spans_width(r);
+            if must_w + rw + 1 > area_w {
+                let avail_r = area_w.saturating_sub(must_w + 1);
+                if avail_r >= 8 {
+                    let fitted = truncate_spans(r, avail_r, g.ellipsis()).spans;
+                    right = Some(fitted);
+                } else {
+                    right = None;
+                }
+            }
+        }
+        let left_budget = match &right {
+            Some(r) => area_w.saturating_sub(spans_width(r) + 1),
+            None => area_w,
+        };
+        let left = fit_footer_left(&segments, left_budget, g.ellipsis());
+        let left_w = spans_width(&left);
         let mut spans: Vec<Span<'static>> = Vec::new();
-        if let Some(right) = right {
-            let right_w = spans_width(&right);
-            let left_w = spans_width(&left);
-            if left_w + right_w < area_w {
+        match right {
+            Some(r) => {
+                let right_w = spans_width(&r);
                 spans.extend(left);
                 spans.push(Span::styled(
-                    " ".repeat(area_w - left_w - right_w),
+                    " ".repeat(area_w.saturating_sub(left_w + right_w).max(1)),
                     Style::default(),
                 ));
-                spans.extend(right);
-            } else if right_w + 2 < area_w {
-                let fitted = truncate_spans(&left, area_w - right_w - 1, g.ellipsis());
-                let fitted_w = spans_width(&fitted.spans);
-                spans.extend(fitted.spans);
-                spans.push(Span::styled(
-                    " ".repeat(area_w.saturating_sub(fitted_w + right_w).max(1)),
-                    Style::default(),
-                ));
-                spans.extend(right);
-            } else {
-                spans.extend(truncate_spans(&right, area_w, g.ellipsis()).spans);
+                spans.extend(r);
             }
-        } else {
-            spans.extend(truncate_spans(&left, area_w, g.ellipsis()).spans);
+            None => spans.extend(left),
         }
-        let _ = p;
         Paragraph::new(Line::from(spans)).render(area, buf);
+    }
+}
+
+struct FooterSegment {
+    priority: u8,
+    order: u8,
+    variants: Vec<Vec<Span<'static>>>,
+}
+
+/// Escolhe os segmentos do rodapé que cabem em `budget`, por prioridade,
+/// mantendo a ordem visual; se nem os obrigatórios couberem, trunca no fim.
+fn fit_footer_left(
+    segments: &[FooterSegment],
+    budget: usize,
+    ellipsis: &str,
+) -> Vec<Span<'static>> {
+    let mut indices: Vec<usize> = (0..segments.len()).collect();
+    indices.sort_by_key(|&i| (segments[i].priority, segments[i].order));
+    let mut chosen: Vec<(u8, Vec<Span<'static>>)> = Vec::new();
+    let mut used = 0usize;
+    for idx in indices {
+        let seg = &segments[idx];
+        let picked = seg
+            .variants
+            .iter()
+            .find(|variant| seg.priority == 0 || used + spans_width(variant) <= budget);
+        if let Some(variant) = picked {
+            used += spans_width(variant);
+            chosen.push((seg.order, variant.clone()));
+        }
+    }
+    chosen.sort_by_key(|(order, _)| *order);
+    let spans: Vec<Span<'static>> = chosen.into_iter().flat_map(|(_, s)| s).collect();
+    if spans_width(&spans) > budget {
+        truncate_spans(&spans, budget, ellipsis).spans
+    } else {
+        spans
     }
 }
 
@@ -1258,7 +1361,9 @@ fn render_dialog(dialog: &Dialog, rect: Rect, buf: &mut Buffer, palette: &Palett
         return;
     }
     let mut lines: Vec<Line<'static>> = Vec::new();
-    for i in 0..3 {
+    let visible = usize::from(inner.height).min(3);
+    let first = dialog.selected.saturating_add(1).saturating_sub(visible);
+    for i in first..first + visible {
         let selected = i == dialog.selected;
         let text = approval_option_text(i, selected, glyphs);
         let style = if selected {
@@ -1283,9 +1388,9 @@ fn render_dialog(dialog: &Dialog, rect: Rect, buf: &mut Buffer, palette: &Palett
 
 /// Texto do rodapé (usado nos testes para inspecionar sem desenhar).
 pub fn footer_summary(session: &SessionStats, welcome: &WelcomeInfo) -> String {
-    let mut s = welcome.model.clone();
+    let mut s = sanitize_terminal(&welcome.model);
     if let Some(e) = &welcome.effort {
-        s.push_str(&format!(" · esforço {e}"));
+        s.push_str(&format!(" · esforço {}", sanitize_terminal(e)));
     }
     s.push_str(&format!(
         " · {} tokens · {}",
@@ -1383,14 +1488,20 @@ mod tests {
     }
 
     #[test]
-    fn abertura_mostra_boas_vindas_entrada_e_rodape() {
+    fn abertura_mostra_cabecalho_compacto_entrada_e_rodape() {
         let mut a = app();
         let (_, text) = draw(&mut a, 90, 26);
         let all = joined(&text);
-        assert!(all.contains("ninho"), "{all}");
-        assert!(all.contains("Modelo") && all.contains("S5") && all.contains("xhigh"));
+        assert!(all.contains("✻ ninho") && all.contains("v0.1.0"), "{all}");
+        assert!(
+            all.contains("modelo S5") && all.contains("esforço xhigh"),
+            "{all}"
+        );
         assert!(all.contains("C:\\dev\\projeto"));
-        assert!(all.contains("Dicas"));
+        assert!(all.contains("/ajuda"), "{all}");
+        // A política de acesso saiu do cabeçalho e foi para /ajuda.
+        assert!(!all.contains("Dicas"), "{all}");
+        assert!(!all.contains("pede confirmação"), "{all}");
         assert!(all.contains("Digite uma tarefa, / para comandos ou @ para arquivos"));
         // Borda inferior da caixa de entrada com dica de teclado.
         assert!(all.contains("Enter envia"), "{all}");
@@ -1431,6 +1542,39 @@ mod tests {
         assert!(footer.contains("2.000.000 tokens"), "{footer}");
         assert!(footer.contains("R$ 3,00"), "{footer}");
         assert!(footer.contains("auto ligado"), "{footer}");
+    }
+
+    #[test]
+    fn rodape_estreito_prioriza_modelo_e_custo_sem_truncar_confirmacoes() {
+        let mut a = app();
+        a.welcome.model = "S5-nano".to_string();
+        a.welcome.effort = Some("low".to_string());
+        a.session = SessionStats {
+            usage: TokenUsage {
+                input_tokens: 1_000_000,
+                cached_tokens: 0,
+                output_tokens: 1_000_000,
+                reasoning_tokens: 0,
+            },
+            cost_brl: 3.0,
+            cost_known: false,
+            requests: 1,
+        };
+        for width in [40u16, 32] {
+            let (_, text) = draw(&mut a, width, 16);
+            let footer = text.last().unwrap();
+            assert!(footer.contains("S5-nano"), "{width}: {footer:?}");
+            assert!(footer.contains("R$ 3,00 (parcial)"), "{width}: {footer:?}");
+            assert!(!footer.contains("confirmaç"), "{width}: {footer:?}");
+            assert!(!footer.contains('…'), "{width}: {footer:?}");
+        }
+        // Com espaço para os tokens, eles entram antes de esforço e acesso.
+        let (_, text) = draw(&mut a, 52, 16);
+        let footer = text.last().unwrap();
+        assert!(footer.contains("S5-nano"), "{footer:?}");
+        assert!(footer.contains("2.000.000 tokens"), "{footer:?}");
+        assert!(footer.contains("R$ 3,00 (parcial)"), "{footer:?}");
+        assert!(!footer.contains('…'), "{footer:?}");
     }
 
     #[test]
@@ -1499,7 +1643,7 @@ mod tests {
             all.contains("/esforco") && all.contains("mostra ou define"),
             "{all}"
         );
-        assert!(!all.contains("/ajuda"), "{all}");
+        assert!(!all.contains("mostra a ajuda"), "{all}");
         // Tab completa com espaço (comando com argumento).
         press(&mut a, KeyCode::Tab);
         assert_eq!(a.input.text(), "/esforco ");
@@ -1530,6 +1674,30 @@ mod tests {
         assert_eq!(name, "/raciocinio");
         press(&mut a, KeyCode::Enter);
         assert_eq!(a.take_actions(), vec![Action::Command(name)]);
+    }
+
+    #[test]
+    fn menu_barra_enter_no_meio_do_texto_nao_executa_nem_apaga_a_mensagem() {
+        let mut a = app();
+        typ(&mut a, "explique /limpar");
+        let selected = match a.menu.as_ref().unwrap().selected_item().unwrap() {
+            MenuItem::Command { name, .. } => name.clone(),
+            other => panic!("esperava comando, veio {other:?}"),
+        };
+        assert_eq!(selected, "/limpar");
+        press(&mut a, KeyCode::Enter);
+        assert!(
+            a.take_actions().is_empty(),
+            "não deveria executar comando no meio do texto"
+        );
+        assert!(a.menu.is_none());
+        assert_eq!(a.input.text(), "explique /limpar");
+        // O segundo Enter envia a frase inteira como mensagem.
+        press(&mut a, KeyCode::Enter);
+        assert_eq!(
+            a.take_actions(),
+            vec![Action::SubmitTurn("explique /limpar".to_string())]
+        );
     }
 
     #[test]
@@ -1696,7 +1864,92 @@ mod tests {
         let (_, text) = draw(&mut a, 90, 24);
         let all = joined(&text);
         assert!(all.contains("Sim, liberar nesta sessão"), "{all}");
-        assert!(all.contains("Enter envia"), "{all}");
+        assert!(all.contains("Esc cancela a resposta"), "{all}");
+    }
+
+    #[test]
+    fn dialogo_tem_respiro_e_mostra_previa_em_janela_baixa() {
+        let mut a = app();
+        a.start_turn(CancelToken::new());
+        a.apply_ui_event(UiEvent::RequestStart);
+        let info = ToolCallInfo {
+            name: "write".to_string(),
+            description: "write a.txt".to_string(),
+            arg: "a.txt".to_string(),
+            change: None,
+        };
+        a.apply_ui_event(UiEvent::ToolCall(info));
+        let preview = "⚠ ATENÇÃO: caminho FORA do diretório do projeto: ../a.txt\n+ linha 1\n+ linha 2\n+ linha 3\n+ linha final";
+        let (tx, _rx) = mpsc::sync_channel(1);
+        a.apply_ui_event(UiEvent::Approval {
+            description: "write a.txt".to_string(),
+            preview: preview.to_string(),
+            responder: tx,
+        });
+        let (_, text) = draw(&mut a, 90, 12);
+        let all = joined(&text);
+        assert!(all.contains("Permitir write a.txt?"), "{all}");
+        assert!(
+            all.contains("+ linha final"),
+            "prévia deveria continuar visível: {all}"
+        );
+        assert!(all.contains("❯ Sim") && all.contains("Não"), "{all}");
+        let title_row = text
+            .iter()
+            .position(|l| l.contains("Permitir write a.txt?"))
+            .unwrap();
+        assert!(title_row >= 1);
+        assert!(
+            text[title_row - 1].trim().is_empty(),
+            "faltou respiro acima do diálogo: {:?}",
+            text[title_row - 1]
+        );
+        assert!(
+            text[title_row].trim_start().starts_with('╭'),
+            "{:?}",
+            text[title_row]
+        );
+
+        // Em janela alta o diálogo mantém a linha de dica abaixo das opções.
+        let (_, text) = draw(&mut a, 90, 24);
+        let all = joined(&text);
+        assert!(all.contains("Enter confirma"), "{all}");
+        let title_row = text
+            .iter()
+            .position(|l| l.contains("Permitir write a.txt?"))
+            .unwrap();
+        assert!(
+            text[title_row - 1].trim().is_empty(),
+            "{:?}",
+            text[title_row - 1]
+        );
+    }
+
+    #[test]
+    fn metadados_do_cabecalho_e_rodape_sao_sanitizados() {
+        let dirty = WelcomeInfo {
+            version: "0.1.0".to_string(),
+            model: "S5\x1b]0;modelo\x07".to_string(),
+            effort: Some("high\x1b]0;esforco\x07".to_string()),
+            cwd: "C:\\dev\\\x1b]0;pasta\x07projeto".to_string(),
+            auto_approve: false,
+            show_reasoning: false,
+        };
+        let mut a = App::new(
+            palette(),
+            Glyphs::new(true),
+            dirty,
+            vec![],
+            PathBuf::from("."),
+        );
+        let (_, text) = draw(&mut a, 90, 24);
+        let all = joined(&text);
+        assert!(!all.contains('\x1b'), "{all:?}");
+        assert!(!all.contains("]0;"), "{all:?}");
+        assert!(all.contains("C:\\dev\\projeto"), "{all}");
+        let footer = text.last().unwrap();
+        assert!(footer.contains("S5"), "{footer:?}");
+        assert!(footer.contains("high"), "{footer:?}");
     }
 
     #[test]

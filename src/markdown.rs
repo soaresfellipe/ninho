@@ -252,11 +252,28 @@ impl<'a> Renderer<'a> {
                 };
                 self.push_inline(&text, style);
             }
-            Event::Html(_)
-            | Event::InlineHtml(_)
-            | Event::FootnoteReference(_)
-            | Event::InlineMath(_)
-            | Event::DisplayMath(_) => {}
+            Event::Html(html) => {
+                // HTML não é interpretado: o bloco aparece como texto
+                // sanitizado para que o conteúdo dentro das tags não suma.
+                self.flush_paragraph();
+                let clean = sanitize_terminal(&html);
+                let trimmed = clean.trim_end_matches('\n');
+                if !trimmed.trim().is_empty() {
+                    let content = vec![Span::styled(trimmed.to_string(), self.palette.text())];
+                    for line in wrap_spans(&[], &[], &content, self.width) {
+                        self.push_line(line);
+                    }
+                    self.push_blank();
+                }
+            }
+            Event::InlineHtml(html) => {
+                let style = self.current_style();
+                let clean = sanitize_terminal(&html);
+                if !clean.is_empty() {
+                    self.push_inline(&clean, style);
+                }
+            }
+            Event::FootnoteReference(_) | Event::InlineMath(_) | Event::DisplayMath(_) => {}
         }
     }
 
@@ -777,6 +794,20 @@ mod tests {
                 .iter()
                 .any(|s| s.content == "código"
                     && s.style.add_modifier.contains(Modifier::UNDERLINED))
+        );
+    }
+
+    #[test]
+    fn bloco_html_aparece_como_texto_sanitizado() {
+        let lines = render("<div>\nPasso 1 dentro do HTML\n</div>\n\nFora do HTML.", 60);
+        let joined = plain(&lines).join("\n");
+        assert!(joined.contains("Passo 1 dentro do HTML"), "{joined}");
+        assert!(joined.contains("Fora do HTML."), "{joined}");
+        let inline = render("antes <b>negrito</b> depois", 60);
+        let joined = plain(&inline).join("\n");
+        assert!(
+            joined.contains("negrito") && joined.contains("depois"),
+            "{joined}"
         );
     }
 }

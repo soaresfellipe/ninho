@@ -329,44 +329,44 @@ pub fn apply_completion(text: &str, trigger: &Trigger, replacement: &str) -> (St
     (out, cursor)
 }
 
-/// Texto a inserir ao aceitar um item do menu; `None` quando o item deve ser
-/// executado na hora (comando sem argumentos).
-pub fn completion_replacement(item: &MenuItem) -> Option<String> {
-    match item {
-        MenuItem::Command {
-            name, takes_args, ..
-        } => {
-            if *takes_args {
-                Some(format!("{name} "))
-            } else {
-                None
-            }
-        }
-        MenuItem::File { path } => Some(format!("@{path} ")),
-    }
-}
-
-/// Lista arquivos do projeto para o autocompletar `@`, respeitando `.gitignore`.
+/// Lista arquivos do projeto para o autocompletar `@`, respeitando `.gitignore`
+/// mesmo fora de um repositório git.
 pub fn collect_project_files(cwd: &Path, limit: usize) -> Vec<String> {
     const SKIP_DIRS: &[&str] = &[
         ".git",
         "node_modules",
         "target",
+        "vendor",
+        "Pods",
         ".venv",
         "venv",
         "__pycache__",
         "dist",
         "build",
+        "out",
+        "coverage",
         ".next",
         ".cache",
+        ".turbo",
+        ".gradle",
+        ".idea",
+        ".vscode",
+        ".terraform",
+        "bower_components",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
     ];
     let mut files = Vec::new();
+    let root = cwd.to_path_buf();
     let walker = ignore::WalkBuilder::new(cwd)
-        .hidden(true)
+        .hidden(false)
         .follow_links(false)
         .git_global(false)
-        .filter_entry(|entry| {
-            if entry.file_type().is_some_and(|t| t.is_dir()) {
+        .require_git(false)
+        .filter_entry(move |entry| {
+            // A raiz não é podada mesmo que se chame "target", "build" etc.
+            if entry.path() != root && entry.file_type().is_some_and(|t| t.is_dir()) {
                 let name = entry.file_name().to_string_lossy();
                 !SKIP_DIRS.contains(&name.as_ref())
             } else {
@@ -451,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn completar_comando_sem_argumentos_retorna_none() {
+    fn completar_comando_sem_argumentos_nao_pede_espaco() {
         let menu = build_menu("/aju", 4, &[]).unwrap();
         let item = menu.selected_item().unwrap();
         assert_eq!(
@@ -463,12 +463,16 @@ mod tests {
                 takes_args: false,
             }
         );
-        assert!(completion_replacement(item).is_none());
 
         let menu = build_menu("/mod", 4, &[]).unwrap();
         assert_eq!(
-            completion_replacement(menu.selected_item().unwrap()),
-            Some("/modelo ".to_string())
+            menu.selected_item(),
+            Some(&MenuItem::Command {
+                name: "/modelo".into(),
+                args: "[nome]".into(),
+                summary: "mostra ou troca o modelo da sessão".into(),
+                takes_args: true,
+            })
         );
     }
 
@@ -550,5 +554,34 @@ mod tests {
         std::fs::write(dir.path().join(".git/HEAD"), "ref").unwrap();
         let files = collect_project_files(dir.path(), 100);
         assert_eq!(files, vec!["README.md", "src/main.rs"]);
+    }
+
+    #[test]
+    fn coleta_mostra_dotfiles_e_respeita_gitignore_fora_de_repositorio() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".github/workflows")).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "ignorado.txt\n").unwrap();
+        std::fs::write(dir.path().join("ignorado.txt"), "x").unwrap();
+        std::fs::write(dir.path().join("mantido.txt"), "x").unwrap();
+        std::fs::write(dir.path().join(".env.example"), "CHAVE=\n").unwrap();
+        std::fs::write(dir.path().join(".github/workflows/ci.yml"), "on: push\n").unwrap();
+        let files = collect_project_files(dir.path(), 100);
+        assert!(files.contains(&".env.example".to_string()), "{files:?}");
+        assert!(
+            files.contains(&".github/workflows/ci.yml".to_string()),
+            "{files:?}"
+        );
+        assert!(files.contains(&"mantido.txt".to_string()), "{files:?}");
+        assert!(!files.contains(&"ignorado.txt".to_string()), "{files:?}");
+    }
+
+    #[test]
+    fn coleta_nao_poda_a_raiz_com_nome_de_diretorio_ignorado() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("target");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn x() {}").unwrap();
+        let files = collect_project_files(&root, 100);
+        assert_eq!(files, vec!["src/lib.rs"]);
     }
 }

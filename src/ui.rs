@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::agent::{ApprovalDecision, SessionStats, Ui};
+use crate::agent::{ApprovalDecision, PARTIAL_COST_NOTE, SessionStats, Ui};
 use crate::client::CancelToken;
 use crate::sanitize::sanitize_terminal;
 use crate::tools::ToolOutcome;
@@ -522,7 +522,7 @@ pub fn format_usage_line(
         format_brl(session.cost_brl)
     );
     if !session.cost_known {
-        line.push_str(" (parcial: modelo sem preço tabelado)");
+        line.push_str(PARTIAL_COST_NOTE);
     }
     line
 }
