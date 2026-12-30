@@ -21,12 +21,20 @@ param(
             if ($url.Scheme -ne 'https' -or $hostsConfiaveis -notcontains $url.Host) {
                 throw "Origem não confiável: $url"
             }
+            $eapAnterior = $ErrorActionPreference
+            # Sem -OutFile: a partir do PowerShell 7.7, -OutFile faz o
+            # Invoke-WebRequest não devolver a resposta. E com 'Stop', o
+            # redirecionamento excedido vira uma exceção sem resposta; sob
+            # 'SilentlyContinue', o 302 volta com código e Location intactos.
+            $ErrorActionPreference = 'SilentlyContinue'
             try {
-                $resposta = Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $OutFile `
+                $resposta = Invoke-WebRequest -UseBasicParsing -Uri $url `
                     -MaximumRedirection 0 -SkipHttpErrorCheck
             } catch {
                 $resposta = $_.Exception.Response
                 if ($null -eq $resposta) { throw }
+            } finally {
+                $ErrorActionPreference = $eapAnterior
             }
             $codigo = [int]$resposta.StatusCode
             if ($codigo -ge 300 -and $codigo -le 399) {
@@ -45,6 +53,11 @@ param(
             if ($codigo -lt 200 -or $codigo -gt 299) {
                 throw "Resposta inesperada do GitHub (HTTP $codigo)."
             }
+            $conteudo = $resposta.Content
+            if ($conteudo -is [string]) {
+                $conteudo = [Text.Encoding]::UTF8.GetBytes($conteudo)
+            }
+            [IO.File]::WriteAllBytes($OutFile, $conteudo)
             return
         }
     }
