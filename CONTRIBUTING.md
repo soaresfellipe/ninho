@@ -26,6 +26,8 @@ cargo test --locked --all-targets
 
 Se mexer nas dependências, mantenha `Cargo.lock` no PR e verifique `cargo +1.88.0 test --locked --all-targets` (instale essa versão via `rustup toolchain install 1.88.0`).
 
+Veja também como abrir o [devcontainer ou instalar o hook de pré-commit](.devcontainer/README.md).
+
 ## Issues e PRs
 
 1. Procure uma [issue existente](https://github.com/soaresfellipe/ninho/issues). Para começar, veja [`good first issue`](https://github.com/soaresfellipe/ninho/labels/good%20first%20issue) e [`help wanted`](https://github.com/soaresfellipe/ninho/labels/help%20wanted). Se encontrar uma falha de segurança, siga [SECURITY.md](SECURITY.md) em vez de abrir uma issue pública.
