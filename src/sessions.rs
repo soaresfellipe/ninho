@@ -374,6 +374,8 @@ pub fn clean_old(root: &Path) -> io::Result<usize> {
 }
 
 pub(crate) struct Journal {
+    // Usado só pelos ganchos de teste que simulam e reparam a falha de escrita.
+    #[cfg_attr(not(test), allow(dead_code))]
     path: PathBuf,
     file: File,
     /// Fim do último registro gravado com sucesso; base para descartar uma
