@@ -39,7 +39,7 @@ jobs:
 
       - name: Artefato Windows para verificação
         if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: ninho-windows
           path: target/release/ninho.exe
