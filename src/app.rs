@@ -2092,9 +2092,8 @@ mod tests {
                 level: MessageLevel::Info,
                 text: "Comando executado.".to_string(),
             }],
-            quit: false,
             cleared: true,
-            toggle_mouse: false,
+            ..Default::default()
         });
         let (_, text) = draw(&mut a, 80, 20);
         let all = joined(&text);
