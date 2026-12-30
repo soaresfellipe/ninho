@@ -18,7 +18,7 @@ use ratatui::widgets::{Block, Paragraph, Widget};
 
 use crate::agent::{Agent, AgentError, ApprovalDecision, SessionStats, TurnResult};
 use crate::client::CancelToken;
-use crate::commands::{MessageLevel, execute_command};
+use crate::commands::{MessageLevel, NOTHING_TO_COMPACT, compaction_instructions, execute_command};
 use crate::complete::{self, MenuItem, MenuState, TriggerKind};
 use crate::input::InputState;
 use crate::sanitize::sanitize_terminal;
@@ -51,6 +51,7 @@ pub enum UiEvent {
     },
     Incomplete,
     Notice(String),
+    CompactionFinished(Result<bool, AgentError>),
     TurnFinished(Result<TurnResult, AgentError>),
 }
 
@@ -58,6 +59,7 @@ pub enum UiEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     SubmitTurn(String),
+    Compact(String),
     Command(String),
 }
 
@@ -215,7 +217,7 @@ impl App {
     pub fn restore_session(&mut self, agent: &Agent) {
         self.sync_from_agent(agent);
         self.reset_transcript();
-        for (is_user, text) in conversation_messages(agent.history()) {
+        for (is_user, text) in conversation_messages(agent.restored_history()) {
             self.transcript.push(if is_user {
                 BlockKind::User(text)
             } else {
@@ -445,6 +447,20 @@ impl App {
                     level: NoticeLevel::Info,
                     text,
                 });
+            }
+            UiEvent::CompactionFinished(result) => {
+                self.active_turn = None;
+                let notice = match result {
+                    Ok(true) => None,
+                    Ok(false) => Some((NoticeLevel::Info, NOTHING_TO_COMPACT.to_owned())),
+                    Err(AgentError::Cancelled) => {
+                        Some((NoticeLevel::Info, "Compactação cancelada.".to_owned()))
+                    }
+                    Err(error) => Some((NoticeLevel::Error, error.to_string())),
+                };
+                if let Some((level, text)) = notice {
+                    self.transcript.push(BlockKind::Notice { level, text });
+                }
             }
             UiEvent::TurnFinished(result) => self.finish_turn(result),
         }
@@ -774,7 +790,9 @@ impl App {
         self.input.push_history(&text);
         self.input.clear();
         self.scroll_to_bottom();
-        if text.starts_with('/') {
+        if let Some(instructions) = compaction_instructions(&text) {
+            self.actions.push(Action::Compact(instructions.to_owned()));
+        } else if text.starts_with('/') {
             self.actions.push(Action::Command(text));
         } else {
             self.transcript.push(BlockKind::User(text.clone()));
@@ -2121,6 +2139,7 @@ mod tests {
             shell_timeout: Duration::from_secs(5),
             instructions: String::new(),
             max_iterations: 2,
+            compact_threshold_percent: crate::config::DEFAULT_COMPACT_THRESHOLD_PERCENT,
         };
         let mut agent = Agent::new(Box::new(ScriptedClient::new(vec![])), config);
         a.run_command(&mut agent, "/modelo sabia-4");

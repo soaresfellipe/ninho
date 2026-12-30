@@ -346,6 +346,14 @@ fn interactive_text(mut agent: Agent, cwd: &Path, stdin_tty: bool) -> ExitCode {
 /// Trata uma linha digitada no modo texto. Retorna `false` quando o usuário
 /// pediu para sair.
 fn process_input(line: &str, agent: &mut Agent, ui: &mut TerminalUi, cwd: &Path) -> bool {
+    if let Some(instructions) = commands::compaction_instructions(line) {
+        match agent.compact(instructions, ui) {
+            Ok(true) => {}
+            Ok(false) => ui.info(commands::NOTHING_TO_COMPACT),
+            Err(e) => ui.error(&e.to_string()),
+        }
+        return true;
+    }
     if line.starts_with('/') {
         let result = commands::execute_command(line, agent, cwd, None);
         if result.resumed {
@@ -376,7 +384,7 @@ fn show_restored_session(agent: &Agent, ui: &mut TerminalUi) {
     if agent.history().is_empty() && agent.stats().requests == 0 {
         return;
     }
-    for (is_user, text) in conversation_messages(agent.history()) {
+    for (is_user, text) in conversation_messages(agent.restored_history()) {
         let speaker = if is_user { "Você" } else { "ninho" };
         ui.plain(&format!("{speaker}:\n{text}"));
     }

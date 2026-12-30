@@ -18,6 +18,7 @@ Comandos:
   /auto               liga ou desliga a aprovação automática de write, edit, shell e acesso fora do projeto
   /mouse              liga ou desliga a captura do mouse na tela cheia (para copiar texto)
   /custo              mostra o uso de tokens e o custo estimado da sessão
+  /compactar [foco]   resume os turnos antigos e mantém os recentes por inteiro
   /sessoes [número]   lista as sessões desta pasta ou retoma a escolhida
   /nova, /limpar      limpa a tela e começa uma conversa nova (a anterior fica salva)
   /sair               encerra o ninho
@@ -103,6 +104,13 @@ pub fn effort_label(agent: &Agent) -> &'static str {
         Some(e) => e.as_str(),
         None => "não se aplica a este modelo",
     }
+}
+
+pub const NOTHING_TO_COMPACT: &str = "Ainda não há turnos antigos para compactar.";
+
+pub fn compaction_instructions(line: &str) -> Option<&str> {
+    let mut parts = line.trim().splitn(2, char::is_whitespace);
+    (parts.next()? == "/compactar").then(|| parts.next().unwrap_or("").trim())
 }
 
 /// Executa um comando `/`. `mouse_captured`: `None` fora da tela cheia;
@@ -356,6 +364,7 @@ mod tests {
             shell_timeout: Duration::from_secs(5),
             instructions: String::new(),
             max_iterations: 2,
+            compact_threshold_percent: crate::config::DEFAULT_COMPACT_THRESHOLD_PERCENT,
         };
         Agent::new(Box::new(ScriptedClient::new(vec![])), config)
     }

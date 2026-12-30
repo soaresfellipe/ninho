@@ -58,6 +58,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         summary: "mostra tokens e custo estimado da sessão",
     },
     CommandSpec {
+        name: "/compactar",
+        aliases: &[],
+        args: "[foco]",
+        summary: "resume os turnos antigos e preserva os recentes",
+    },
+    CommandSpec {
         name: "/sessoes",
         aliases: &[],
         args: "[número]",

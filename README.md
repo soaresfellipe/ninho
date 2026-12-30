@@ -86,6 +86,7 @@ Comandos disponíveis na conversa:
 | `/auto` | Liga/desliga a aprovação automática de `write`, `edit` e `shell` |
 | `/mouse` | Liga/desliga a captura do mouse na tela cheia (para copiar texto) |
 | `/custo` | Mostra tokens e custo estimado da sessão |
+| `/compactar [foco]` | Resume os turnos antigos; você pode indicar o que o resumo deve priorizar |
 | `/sessoes [número]` | Lista as sessões desta pasta; com um número, retoma a conversa escolhida |
 | `/nova` ou `/limpar` | Começa uma conversa nova sem apagar a anterior |
 | `/sair` | Encerra (também funciona `Ctrl+D` com a entrada vazia ou `Ctrl+C` duas vezes) |
@@ -251,7 +252,7 @@ Estrutura:
 - `Esc` durante uma ferramenta `shell` em execução não mata o processo filho: o comando termina (respeitando o timeout) e só então o cancelamento encerra o turno.
 - No modo texto simples (sem tela cheia), a entrada é lida linha a linha, sem menus de autocompletar nem rolagem própria; `Ctrl+C` nesse modo encerra o processo em vez de limpar a linha.
 - A ferramenta `shell` não suporta comandos interativos nem mantém estado entre chamadas (cada comando roda em um shell novo).
-- Não há compactação automática de histórico: conversas muito longas podem se aproximar do limite de contexto do modelo (`/limpar` zera a sessão).
+- A compactação automática usa uma estimativa do contexto e começa em 80% da janela dos modelos conhecidos. Para ajustar, defina `compact_threshold_percent` (1 a 100) no TOML. O mesmo modelo resume os turnos antigos, mantém inteiros os dois últimos e o turno em andamento, e o custo do resumo entra no total da sessão. O histórico local continua íntegro. Se apenas os turnos recentes já excederem a janela, use mensagens menores ou comece outra sessão.
 - O custo é estimado com os preços de tabela padrão; promoções de horário, Flex e Batch não são consideradas.
 - Ainda não há ferramentas nativas da Maritaca (busca na web, execução de código no servidor etc.).
 

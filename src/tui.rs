@@ -263,7 +263,10 @@ fn event_loop(
     loop {
         // Eventos da thread do agente.
         while let Ok(event) = ui_rx.try_recv() {
-            let finished = matches!(event, UiEvent::TurnFinished(_));
+            let finished = matches!(
+                event,
+                UiEvent::TurnFinished(_) | UiEvent::CompactionFinished(_)
+            );
             let was_usage = matches!(event, UiEvent::Usage { .. });
             app.apply_ui_event(event);
             if finished {
@@ -311,10 +314,12 @@ fn event_loop(
                     }
                     update_summary(&app.session);
                 }
-                Action::SubmitTurn(prompt) => {
+                Action::SubmitTurn(ref prompt) | Action::Compact(ref prompt) => {
                     if app.turn_active() {
                         continue;
                     }
+                    let compact = matches!(action, Action::Compact(_));
+                    let prompt = prompt.clone();
                     let cancel = CancelToken::new();
                     app.start_turn(cancel.clone());
                     let ui = TuiUi {
@@ -328,11 +333,15 @@ fn event_loop(
                         .name("ninho-agent".to_string())
                         .spawn(move || {
                             let mut ui = ui;
-                            let result = {
+                            let event = {
                                 let mut guard = agent.lock().unwrap_or_else(|e| e.into_inner());
-                                guard.run_turn(&prompt, &mut ui)
+                                if compact {
+                                    UiEvent::CompactionFinished(guard.compact(&prompt, &mut ui))
+                                } else {
+                                    UiEvent::TurnFinished(guard.run_turn(&prompt, &mut ui))
+                                }
                             };
-                            let _ = tx.send(UiEvent::TurnFinished(result));
+                            let _ = tx.send(event);
                         });
                     if let Err(e) = spawned {
                         app.apply_ui_event(UiEvent::TurnFinished(Err(

@@ -2,6 +2,7 @@ pub mod agent;
 pub mod app;
 pub mod client;
 pub mod commands;
+mod compaction;
 pub mod complete;
 pub mod config;
 pub mod diagnostico;
