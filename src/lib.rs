@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod client;
+mod compaction;
 pub mod config;
 pub mod instructions;
 pub mod sanitize;

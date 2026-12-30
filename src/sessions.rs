@@ -30,6 +30,12 @@ pub(crate) enum Record {
     DiscardReasoning {
         before: usize,
     },
+    Compact {
+        removed: usize,
+        summary: Value,
+        stats: SessionStats,
+        model: String,
+    },
 }
 
 pub(crate) struct SavedSession {
@@ -37,6 +43,7 @@ pub(crate) struct SavedSession {
     pub(crate) history: Vec<Value>,
     pub(crate) stats: SessionStats,
     pub(crate) model: Option<String>,
+    pub(crate) transcript: Option<Vec<Value>>,
 }
 
 pub struct SessionEntry {
@@ -160,6 +167,7 @@ impl SessionStore {
             ));
         }
         let mut history = Vec::new();
+        let mut transcript: Option<Vec<Value>> = None;
         let mut stats = SessionStats::new();
         let mut model = None;
         let end = loop {
@@ -170,6 +178,9 @@ impl SessionStore {
                     stats: snapshot,
                     model: last_model,
                 }) => {
+                    if let Some(transcript) = &mut transcript {
+                        transcript.extend(items.iter().cloned());
+                    }
                     history.extend(items);
                     if let Some(snapshot) = snapshot {
                         stats = snapshot;
@@ -180,6 +191,23 @@ impl SessionStore {
                 }
                 Some(Record::DiscardReasoning { before }) => {
                     discard_reasoning(&mut history, before)
+                }
+                Some(Record::Compact {
+                    removed,
+                    summary,
+                    stats: snapshot,
+                    model: name,
+                }) => {
+                    if removed == 0 || removed >= history.len() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "compactação fora dos limites do histórico.",
+                        ));
+                    }
+                    transcript.get_or_insert_with(|| history.clone());
+                    history.splice(..removed, [summary]);
+                    stats = snapshot;
+                    model = Some(name);
                 }
                 None => break position,
             }
@@ -198,18 +226,26 @@ impl SessionStore {
             history,
             stats,
             model,
+            transcript,
         })
     }
 
     fn redact_record(&self, mut record: Record) -> Record {
-        if let Some(key) = &self.api_key
-            && let Record::Append { items, model, .. } = &mut record
-        {
-            for item in items {
-                redact(item, key);
-            }
-            if let Some(model) = model {
-                *model = model.replace(key, "[chave omitida]");
+        if let Some(key) = &self.api_key {
+            match &mut record {
+                Record::Append { items, model, .. } => {
+                    for item in items {
+                        redact(item, key);
+                    }
+                    if let Some(model) = model {
+                        *model = model.replace(key, "[chave omitida]");
+                    }
+                }
+                Record::Compact { summary, model, .. } => {
+                    redact(summary, key);
+                    *model = model.replace(key, "[chave omitida]");
+                }
+                Record::DiscardReasoning { .. } => {}
             }
         }
         record

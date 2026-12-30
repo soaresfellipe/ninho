@@ -9,6 +9,7 @@ use serde::Deserialize;
 use crate::usage::DEFAULT_BASE_URL;
 
 pub const CONFIG_FILE_NAME: &str = "config.toml";
+pub const DEFAULT_COMPACT_THRESHOLD_PERCENT: u8 = 80;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReasoningEffort {
@@ -71,6 +72,7 @@ pub struct FileConfig {
     pub shell_timeout_secs: Option<u64>,
     pub api_key: Option<String>,
     pub base_url: Option<String>,
+    pub compact_threshold_percent: Option<u8>,
 }
 
 impl fmt::Debug for FileConfig {
@@ -84,6 +86,7 @@ impl fmt::Debug for FileConfig {
             .field("shell_timeout_secs", &self.shell_timeout_secs)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redigida>"))
             .field("base_url", &self.base_url)
+            .field("compact_threshold_percent", &self.compact_threshold_percent)
             .finish()
     }
 }
@@ -109,6 +112,7 @@ pub struct Config {
     pub shell_timeout: Duration,
     pub base_url: String,
     pub config_path: Option<PathBuf>,
+    pub compact_threshold_percent: u8,
 }
 
 impl fmt::Debug for Config {
@@ -123,6 +127,7 @@ impl fmt::Debug for Config {
             .field("shell_timeout", &self.shell_timeout)
             .field("base_url", &self.base_url)
             .field("config_path", &self.config_path)
+            .field("compact_threshold_percent", &self.compact_threshold_percent)
             .finish()
     }
 }
@@ -368,6 +373,17 @@ pub fn resolve(
         .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
     validate_base_url(&base_url)?;
 
+    let compact_threshold_percent = file
+        .compact_threshold_percent
+        .unwrap_or(DEFAULT_COMPACT_THRESHOLD_PERCENT);
+    if !(1..=100).contains(&compact_threshold_percent) {
+        return Err(ConfigError::Invalid {
+            key: "compact_threshold_percent".into(),
+            value: compact_threshold_percent.to_string(),
+            expected: "um percentual inteiro de 1 a 100",
+        });
+    }
+
     Ok(Config {
         api_key,
         model,
@@ -378,6 +394,7 @@ pub fn resolve(
         shell_timeout: Duration::from_secs(shell_timeout_secs),
         base_url,
         config_path,
+        compact_threshold_percent,
     })
 }
 
@@ -438,6 +455,7 @@ mod tests {
         assert_eq!(cfg.shell_timeout, Duration::from_secs(120));
         assert_eq!(cfg.api_key, None);
         assert_eq!(cfg.max_output_tokens, None);
+        assert_eq!(cfg.compact_threshold_percent, 80);
     }
 
     #[test]
@@ -453,6 +471,7 @@ max_output_tokens = 4096
 show_reasoning = true
 auto_approve = false
 shell_timeout_secs = 30
+compact_threshold_percent = 30
 api_key = "chave-do-arquivo"
 "#,
         )
@@ -469,6 +488,7 @@ api_key = "chave-do-arquivo"
         assert_eq!(cfg.max_output_tokens, Some(4096));
         assert!(cfg.show_reasoning);
         assert_eq!(cfg.shell_timeout, Duration::from_secs(30));
+        assert_eq!(cfg.compact_threshold_percent, 30);
         assert_eq!(cfg.api_key.as_deref(), Some("chave-do-env"));
         assert_eq!(cfg.config_path.as_deref(), Some(file.as_path()));
 

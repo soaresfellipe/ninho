@@ -18,6 +18,9 @@ model = "S5"
 # Lembre que os tokens de raciocínio contam dentro desse limite.
 # max_output_tokens = 16384
 
+# Percentual da janela estimada que dispara a compactação automática (1 a 100).
+# compact_threshold_percent = 80
+
 # Mostra o raciocínio no terminal (resumo no S5; texto puro no S5-nano).
 # show_reasoning = false
 
