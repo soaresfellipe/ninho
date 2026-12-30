@@ -4,7 +4,9 @@ O ninho é um CLI em Rust para usar os modelos da Maritaca AI. Melhorias na docu
 
 ## Ambiente e testes
 
-Instale Git e [Rust via rustup](https://rustup.rs/) (mínimo: 1.88). Em um clone, rode:
+Instale Git e [Rust via rustup](https://rustup.rs/) (mínimo: 1.88). No Windows com o alvo MSVC padrão, aceite os pré-requisitos oferecidos pelo rustup ou instale o Visual Studio Build Tools com a carga de trabalho **Desenvolvimento para desktop com C++**.
+
+Em um clone, rode:
 
 ```sh
 rustup component add rustfmt clippy
@@ -14,7 +16,7 @@ cargo run --locked -- --help
 
 Os testes não precisam de uma conta da Maritaca nem de uma chave real. Quando testam o cliente HTTP, usam um servidor local; seu ambiente precisa permitir conexões de loopback.
 
-Antes de abrir um PR, rode os mesmos checks principais do CI:
+Antes de abrir um PR, rode as verificações de formatação, lint e testes que o CI também executa. Os comandos locais abaixo usam `--locked` para impedir alterações involuntárias no `Cargo.lock`; o CI padrão não exige essa opção.
 
 ```sh
 cargo fmt --all -- --check
@@ -33,4 +35,4 @@ Se mexer nas dependências, mantenha `Cargo.lock` no PR e verifique `cargo +1.88
 
 Escreva a documentação e as mensagens de terminal em português do Brasil. Não inclua chaves da API, prompts ou arquivos pessoais em issues, testes ou logs. Leia o [Código de Conduta](CODE_OF_CONDUCT.md).
 
-Na triagem, o mantenedor usa `bug`, `documentation` e `enhancement` para distinguir o tipo de trabalho. Melhorias internas e dívida técnica podem ser propostas como `enhancement`, com o motivo e o impacto. Use `good first issue` para tarefas pequenas com escopo claro e `help wanted` quando houver espaço para ajuda.
+O mantenedor usa `triagem` quando ainda é preciso confirmar um bug ou esclarecer uma proposta. Depois, classifica o trabalho como `bug`, `documentation`, `enhancement` ou `dívida técnica`. Para propor uma melhoria interna, explique o impacto observado. Use `good first issue` para tarefas pequenas com escopo claro e `help wanted` quando houver espaço para ajuda.
