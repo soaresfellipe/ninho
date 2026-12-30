@@ -20,8 +20,7 @@ Comandos:
   /custo              mostra o uso de tokens e o custo estimado da sessão
   /compactar [foco]   resume os turnos antigos e mantém os recentes por inteiro
   /sessoes [número]   lista as sessões desta pasta ou retoma a escolhida
-  /nova               começa uma conversa nova sem apagar a anterior
-  /limpar             limpa a tela e começa uma conversa nova
+  /nova, /limpar      limpa a tela e começa uma conversa nova (a anterior fica salva)
   /sair               encerra o ninho
 
 Acesso:
@@ -214,21 +213,14 @@ pub fn execute_command(
                 )
             },
         },
-        "/limpar" | "/clear" => {
+        "/limpar" | "/clear" | "/nova" => {
             agent.reset();
             CommandResult {
                 cleared: true,
                 ..CommandResult::default().info(format!(
-                    "Conversa e estatísticas zeradas. Modelo: {}.",
+                    "Conversa e estatísticas zeradas; a anterior continua salva. Modelo: {}.",
                     agent.config().model
                 ))
-            }
-        }
-        "/nova" => {
-            agent.reset();
-            CommandResult {
-                cleared: true,
-                ..CommandResult::default().info("Conversa nova. A anterior continua salva.")
             }
         }
         "/sessoes" => session_command(agent, arg),
