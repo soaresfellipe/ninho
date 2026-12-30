@@ -35,6 +35,8 @@ Veja também como abrir o [devcontainer ou instalar o hook de pré-commit](.devc
 3. Descreva o problema, o que mudou e como testou. Inclua um teste de regressão para correções de comportamento e ajuste a documentação quando mudar um comando, uma opção ou um padrão.
 4. Abra o PR contra `main`. O mantenedor revisa a contribuição antes do merge; o GitHub Actions também confere Linux, Windows e a versão mínima do Rust.
 
+O workflow **Qualidade Rust** roda após o merge na `main` para PRs comuns. O Nextest repete testes que falham para identificar resultados intermitentes, mas o job falha mesmo se uma tentativa posterior passar. Consulte o relatório de testes no artefato do job.
+
 Escreva a documentação e as mensagens de terminal em português do Brasil. Não inclua chaves da API, prompts ou arquivos pessoais em issues, testes ou logs. Leia o [Código de Conduta](CODE_OF_CONDUCT.md).
 
 O mantenedor usa `triagem` quando ainda é preciso confirmar um bug ou esclarecer uma proposta. Depois, classifica o trabalho como `bug`, `documentation`, `enhancement` ou `dívida técnica`. Para propor uma melhoria interna, explique o impacto observado. Use `good first issue` para tarefas pequenas com escopo claro e `help wanted` quando houver espaço para ajuda.
