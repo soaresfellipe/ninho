@@ -92,8 +92,8 @@ fn main() -> ExitCode {
         }
     };
     let status = executar(cli, log.as_ref());
-    if log.as_ref().is_some_and(Log::falhou) {
-        eprintln!("aviso: não foi possível continuar gravando o log de diagnóstico.");
+    if let Some(aviso) = log.as_ref().and_then(Log::aviso) {
+        eprintln!("aviso: {aviso}");
     }
     status
 }

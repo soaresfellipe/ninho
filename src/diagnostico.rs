@@ -75,7 +75,13 @@ struct Registro {
 }
 
 #[derive(Clone)]
-pub struct Log(Arc<Mutex<Option<File>>>);
+pub struct Log(Arc<Mutex<Gravacao>>);
+
+enum Gravacao {
+    Ativa { arquivo: File, bytes: u64 },
+    Limite,
+    Falha,
+}
 
 impl Log {
     pub fn novo(path: &Path) -> io::Result<Self> {
@@ -86,7 +92,10 @@ impl Log {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        Ok(Self(Arc::new(Mutex::new(Some(options.open(path)?)))))
+        Ok(Self(Arc::new(Mutex::new(Gravacao::Ativa {
+            arquivo: options.open(path)?,
+            bytes: 0,
+        }))))
     }
 
     pub fn registrar(&self, evento: Evento) {
@@ -97,18 +106,36 @@ impl Log {
                 .as_secs(),
             evento,
         };
-        if let Ok(mut file) = self.0.lock()
-            && let Some(out) = &mut *file
-            && serde_json::to_writer(&mut *out, &registro)
-                .and_then(|()| out.write_all(b"\n").map_err(serde_json::Error::io))
-                .is_err()
-        {
-            *file = None;
+        let Ok(mut gravacao) = self.0.lock() else {
+            return;
+        };
+        let Gravacao::Ativa { arquivo, bytes } = &mut *gravacao else {
+            return;
+        };
+        let Ok(mut linha) = serde_json::to_vec(&registro) else {
+            *gravacao = Gravacao::Falha;
+            return;
+        };
+        linha.push(b'\n');
+        let total = *bytes + linha.len() as u64;
+        if total > MAX_LOG_BYTES {
+            *gravacao = Gravacao::Limite;
+        } else if arquivo.write_all(&linha).is_err() {
+            let _ = arquivo.set_len(*bytes);
+            *gravacao = Gravacao::Falha;
+        } else {
+            *bytes = total;
         }
     }
 
-    pub fn falhou(&self) -> bool {
-        self.0.lock().map_or(true, |file| file.is_none())
+    pub fn aviso(&self) -> Option<&'static str> {
+        match self.0.lock().as_deref() {
+            Ok(Gravacao::Ativa { .. }) => None,
+            Ok(Gravacao::Limite) => Some("log de diagnóstico atingiu o limite de 1 MiB."),
+            Ok(Gravacao::Falha) | Err(_) => {
+                Some("não foi possível continuar gravando o log de diagnóstico.")
+            }
+        }
     }
 }
 
@@ -172,10 +199,10 @@ fn ultimo_erro(path: &Path) -> io::Result<Option<&'static str>> {
             "o log precisa ser um arquivo regular",
         ));
     }
-    let mut dados = String::new();
+    let mut dados = Vec::new();
     File::open(path)?
         .take(MAX_LOG_BYTES + 1)
-        .read_to_string(&mut dados)?;
+        .read_to_end(&mut dados)?;
     if dados.len() as u64 > MAX_LOG_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -183,12 +210,82 @@ fn ultimo_erro(path: &Path) -> io::Result<Option<&'static str>> {
         ));
     }
     let mut ultimo = None;
-    for linha in dados.lines() {
-        let registro: Registro = serde_json::from_str(linha)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "formato de log inválido"))?;
+    for (indice, linha) in dados.split_inclusive(|&byte| byte == b'\n').enumerate() {
+        let registro: Registro = match serde_json::from_slice(linha) {
+            Ok(registro) => registro,
+            Err(_) if indice > 0 && !linha.ends_with(b"\n") => break,
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "formato de log inválido",
+                ));
+            }
+        };
         if let Some(descricao) = registro.evento.descricao() {
             ultimo = Some(descricao);
         }
     }
     Ok(ultimo)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gravacao_para_no_limite_sem_cortar_linhas() {
+        let dir = tempfile::tempdir().unwrap();
+        let caminho = dir.path().join("diagnostico.log");
+        let log = Log::novo(&caminho).unwrap();
+        log.registrar(Evento::FalhaDeRede);
+        for _ in 0..30_000 {
+            log.registrar(Evento::AcessoNaoAutorizado);
+        }
+        assert_eq!(
+            log.aviso(),
+            Some("log de diagnóstico atingiu o limite de 1 MiB.")
+        );
+        let dados = fs::read(&caminho).unwrap();
+        assert!(dados.len() as u64 <= MAX_LOG_BYTES);
+        assert!(dados.len() as u64 >= MAX_LOG_BYTES - 100);
+        assert!(dados.ends_with(b"\n"));
+        assert_eq!(
+            ultimo_erro(&caminho).unwrap(),
+            Some("Credencial recusada pela API (401)")
+        );
+        log.registrar(Evento::FalhaDeRede);
+        assert_eq!(fs::read(&caminho).unwrap(), dados);
+    }
+
+    #[test]
+    fn leitura_so_tolera_ultima_linha_truncada_com_prefixo_valido() {
+        let dir = tempfile::tempdir().unwrap();
+        let caminho = dir.path().join("diagnostico.log");
+        let registro = b"{\"unix_secs\":1,\"evento\":\"falha_de_rede\"}\n";
+        fs::write(
+            &caminho,
+            [registro.as_slice(), b"{\"unix_secs\":2,\"evento\":\"\xC3"].concat(),
+        )
+        .unwrap();
+        assert_eq!(
+            ultimo_erro(&caminho).unwrap(),
+            Some("Falha de comunicação com a API")
+        );
+
+        for dados in [
+            b"{\"unix_secs\":".as_slice(),
+            [registro.as_slice(), b"{\"unix_secs\":\n"]
+                .concat()
+                .as_slice(),
+            [registro.as_slice(), b"invalido\n", registro]
+                .concat()
+                .as_slice(),
+        ] {
+            fs::write(&caminho, dados).unwrap();
+            assert_eq!(
+                ultimo_erro(&caminho).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
 }
