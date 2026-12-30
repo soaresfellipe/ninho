@@ -1,0 +1,6 @@
+[profile.ci]
+retries = 2
+flaky-result = "fail"
+
+[profile.ci.junit]
+path = "junit.xml"

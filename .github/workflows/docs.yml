@@ -1,0 +1,49 @@
+name: Documentação
+
+on:
+  pull_request:
+    paths:
+      - '**/*.md'
+      - 'src/**'
+      - '.github/workflows/docs.yml'
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Links e Rustdoc
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: lycheeverse/lychee-action@v2
+        with:
+          args: --offline --no-progress './**/*.md'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Gerar documentação Rust
+        run: |
+          cargo doc --locked --no-deps
+          printf '%s\n' '<!doctype html><html lang="pt-BR"><meta charset="utf-8"><title>Documentação Rust do ninho</title><a href="ninho/index.html">Documentação Rust do ninho</a></html>' > target/doc/index.html
+          touch target/doc/.nojekyll
+      - uses: actions/upload-pages-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          path: target/doc
+
+  publish:
+    name: Publicar Rustdoc
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: deployment
