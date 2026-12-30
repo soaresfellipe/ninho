@@ -3,6 +3,7 @@ pub mod client;
 pub mod config;
 pub mod instructions;
 pub mod sanitize;
+pub mod sessions;
 pub mod tools;
 pub mod ui;
 pub mod usage;

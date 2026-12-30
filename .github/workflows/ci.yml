@@ -37,6 +37,15 @@ jobs:
       - name: Build de release
         run: cargo build --release
 
+      - name: Publicar binário Windows para validação
+        if: matrix.os == 'windows-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ninho-windows
+          path: target/release/ninho.exe
+          if-no-files-found: error
+          retention-days: 3
+
   msrv:
     name: MSRV (1.88)
     runs-on: ubuntu-latest

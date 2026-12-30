@@ -13,6 +13,7 @@ use crate::client::{
 };
 use crate::config::{Config, ReasoningEffort};
 use crate::instructions::{build_instructions, load_agents_instructions};
+use crate::sessions::{Journal, Record, SessionEntry, SessionStore, discard_reasoning};
 use crate::tools::{
     ToolContext, ToolOutcome, describe_call, execute_tool, is_mutating_tool, outside_cwd_paths,
     preview_call, tool_definitions,
@@ -43,9 +44,10 @@ pub trait Ui {
     fn approve(&mut self, name: &str, description: &str, preview: &str) -> ApprovalDecision;
     fn on_usage(&mut self, usage: &TokenUsage, session: &SessionStats);
     fn on_incomplete(&mut self);
+    fn on_notice(&mut self, _message: &str) {}
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct SessionStats {
     pub usage: TokenUsage,
     pub cost_brl: f64,
@@ -100,12 +102,14 @@ impl AgentConfig {
 pub enum AgentError {
     Client(ClientError),
     MaxIterations(usize),
+    Session(std::io::Error),
 }
 
 impl fmt::Display for AgentError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             AgentError::Client(e) => write!(f, "{e}"),
+            AgentError::Session(e) => write!(f, "Não foi possível salvar a sessão: {e}"),
             AgentError::MaxIterations(n) => write!(
                 f,
                 "O agente atingiu o limite de {n} iterações sem terminar a tarefa. \
@@ -142,6 +146,9 @@ pub struct Agent {
     config: AgentConfig,
     history: Vec<Value>,
     stats: SessionStats,
+    session_store: Option<SessionStore>,
+    journal: Option<Journal>,
+    resumed_items: usize,
 }
 
 impl Agent {
@@ -151,6 +158,9 @@ impl Agent {
             config,
             history: Vec::new(),
             stats: SessionStats::new(),
+            session_store: None,
+            journal: None,
+            resumed_items: 0,
         }
     }
 
@@ -164,6 +174,67 @@ impl Agent {
 
     pub fn stats(&self) -> &SessionStats {
         &self.stats
+    }
+
+    pub fn set_session_store(&mut self, store: SessionStore) {
+        self.journal = None;
+        self.resumed_items = 0;
+        self.session_store = Some(store);
+    }
+
+    pub fn saved_sessions(&self) -> std::io::Result<Vec<SessionEntry>> {
+        self.session_store()?.list()
+    }
+
+    pub fn resume(
+        &mut self,
+        entry: &SessionEntry,
+        keep_current_model: bool,
+    ) -> std::io::Result<()> {
+        let mut saved = self.session_store()?.open(entry)?;
+        let missing = interrupted_tool_results(&saved.history);
+        if !missing.is_empty() {
+            saved.journal.append(
+                Record::Append {
+                    items: missing.clone(),
+                    stats: None,
+                    model: None,
+                },
+                self.session_store()?,
+            )?;
+            saved.history.extend(missing);
+        }
+        self.history = saved.history;
+        self.resumed_items = self.history.len();
+        self.stats = saved.stats;
+        if !keep_current_model && let Some(model) = saved.model {
+            self.set_model(model);
+        }
+        self.journal = Some(saved.journal);
+        Ok(())
+    }
+
+    fn session_store(&self) -> std::io::Result<&SessionStore> {
+        self.session_store
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("o caminho para as sessões não está configurado."))
+    }
+
+    fn append_history(&mut self, items: Vec<Value>, record_cost: bool) -> Result<(), AgentError> {
+        if let Some(store) = &self.session_store {
+            let record = Record::Append {
+                items: items.clone(),
+                stats: record_cost.then(|| self.stats.clone()),
+                model: Some(self.config.model.clone()),
+            };
+            if let Some(journal) = &mut self.journal {
+                journal.append(record, store).map_err(AgentError::Session)?;
+            } else {
+                self.journal = Some(store.create(record).map_err(AgentError::Session)?);
+            }
+        }
+        self.history.extend(items);
+        Ok(())
     }
 
     pub fn set_model(&mut self, model: impl Into<String>) {
@@ -190,6 +261,8 @@ impl Agent {
     pub fn reset(&mut self) {
         self.history.clear();
         self.stats = SessionStats::new();
+        self.journal = None;
+        self.resumed_items = 0;
     }
 
     /// Esforço de raciocínio que será efetivamente usado neste modelo
@@ -242,27 +315,55 @@ impl Agent {
         user_input: &str,
         ui: &mut dyn Ui,
     ) -> Result<TurnResult, AgentError> {
-        self.history
-            .push(json!({"role": "user", "content": user_input}));
+        self.append_history(vec![json!({"role": "user", "content": user_input})], false)?;
         let mut turn_usage = TokenUsage::default();
 
         for iteration in 0..self.config.max_iterations {
-            let request = self.build_request();
-            ui.on_request_start();
-            let result = {
-                let mut on_event = |ev: StreamEvent<'_>| match ev {
-                    StreamEvent::TextDelta(text) => ui.on_text_delta(text),
-                    StreamEvent::ReasoningDelta(text) => ui.on_reasoning_delta(text),
+            let completion = loop {
+                let request = self.build_request();
+                ui.on_request_start();
+                let result = {
+                    let mut on_event = |ev: StreamEvent<'_>| match ev {
+                        StreamEvent::TextDelta(text) => ui.on_text_delta(text),
+                        StreamEvent::ReasoningDelta(text) => ui.on_reasoning_delta(text),
+                    };
+                    self.client.stream_response(&request, &mut on_event)
                 };
-                self.client.stream_response(&request, &mut on_event)
+                ui.on_step_end();
+                match result {
+                    Err(error)
+                        if rejected_saved_reasoning(&error)
+                            && self.history[..self.resumed_items]
+                                .iter()
+                                .any(|item| item["type"] == "reasoning") =>
+                    {
+                        if let (Some(journal), Some(store)) =
+                            (&mut self.journal, &self.session_store)
+                        {
+                            journal
+                                .append(
+                                    Record::DiscardReasoning {
+                                        before: self.resumed_items,
+                                    },
+                                    store,
+                                )
+                                .map_err(AgentError::Session)?;
+                        }
+                        discard_reasoning(
+                            &mut self.history,
+                            std::mem::take(&mut self.resumed_items),
+                        );
+                        ui.on_notice(
+                            "A Maritaca recusou o raciocínio salvo. Reenviando a conversa sem ele.",
+                        );
+                    }
+                    other => break other?,
+                }
             };
-            ui.on_step_end();
-            let completion = result?;
             if completion.incomplete {
                 ui.on_incomplete();
             }
 
-            self.history.extend(completion.output.iter().cloned());
             match pricing_for(&self.config.model) {
                 Some(price) => self.stats.cost_brl += completion.usage.cost_brl(&price),
                 None => self.stats.cost_known = false,
@@ -270,9 +371,10 @@ impl Agent {
             self.stats.usage.add(&completion.usage);
             self.stats.requests += 1;
             turn_usage.add(&completion.usage);
+            let calls = extract_function_calls(&completion.output);
+            self.append_history(completion.output, true)?;
             ui.on_usage(&completion.usage, &self.stats);
 
-            let calls = extract_function_calls(&completion.output);
             if calls.is_empty() {
                 return Ok(TurnResult {
                     text: completion.text,
@@ -282,11 +384,14 @@ impl Agent {
             }
             for call in calls {
                 let outcome = self.run_tool_call(&call, ui);
-                self.history.push(json!({
-                    "type": "function_call_output",
-                    "call_id": call.call_id,
-                    "output": outcome.content,
-                }));
+                self.append_history(
+                    vec![json!({
+                        "type": "function_call_output",
+                        "call_id": call.call_id,
+                        "output": outcome.content,
+                    })],
+                    false,
+                )?;
             }
         }
         Err(AgentError::MaxIterations(self.config.max_iterations))
@@ -392,6 +497,43 @@ fn truncate_for_message(s: &str, max_chars: usize) -> String {
 /// Modelos da família S5 (com raciocínio e parâmetro `reasoning`).
 pub fn is_s5_model(model: &str) -> bool {
     model.trim().to_ascii_lowercase().starts_with("s5")
+}
+
+fn rejected_saved_reasoning(error: &ClientError) -> bool {
+    let (code, message) = match error {
+        ClientError::InvalidRequest {
+            status: 400 | 422,
+            code,
+            message,
+        }
+        | ClientError::Api { code, message } => (code.as_deref(), message),
+        _ => return false,
+    };
+    code == Some("invalid_encrypted_content")
+        || (matches!(
+            code,
+            Some("array_above_max_length" | "invalid_value" | "invalid_request_error") | None
+        ) && (message.contains("reasoning") || message.contains("encrypted_content")))
+}
+
+fn interrupted_tool_results(history: &[Value]) -> Vec<Value> {
+    let turn = &history[history
+        .iter()
+        .rposition(|item| item["role"] == "user")
+        .unwrap_or(0)..];
+    extract_function_calls(turn)
+        .into_iter()
+        .filter(|call| {
+            !turn.iter().any(|item| {
+                item["type"] == "function_call_output" && item["call_id"] == call.call_id
+            })
+        })
+        .map(|call| json!({
+            "type": "function_call_output",
+            "call_id": call.call_id,
+            "output": "A sessão foi interrompida antes de registrar o resultado desta ferramenta. Confira o estado dos arquivos antes de repetir a ação.",
+        }))
+        .collect()
 }
 
 /// Extrai as chamadas de ferramenta (itens `function_call`) dos itens de saída.
@@ -557,6 +699,7 @@ mod tests {
         request_starts: usize,
         step_ends: usize,
         incomplete: usize,
+        notices: Vec<String>,
     }
 
     impl TestUi {
@@ -606,6 +749,148 @@ mod tests {
         fn on_incomplete(&mut self) {
             self.incomplete += 1;
         }
+        fn on_notice(&mut self, message: &str) {
+            self.notices.push(message.into());
+        }
+    }
+
+    #[test]
+    fn sessao_retomada_reenvia_sem_raciocinio_recusado() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = || SessionStore::new(dir.path().join("sessoes"), dir.path(), None).unwrap();
+        let encrypted = json!({"type":"reasoning","encrypted_content":"blob","content":[]});
+        let mut initial = message_completion("Guardado.", 3, 5);
+        initial.output.insert(0, encrypted.clone());
+        let mut agent = Agent::new(
+            Box::new(ScriptedClient::new(vec![Ok(initial)])),
+            agent_config(dir.path()),
+        );
+        agent.set_session_store(store());
+        agent
+            .run_turn("Lembre da cor azul.", &mut TestUi::default())
+            .unwrap();
+        drop(agent);
+
+        let rejection = ClientError::InvalidRequest {
+            status: 400,
+            code: Some("invalid_encrypted_content".into()),
+            message: "Não foi possível abrir o raciocínio".into(),
+        };
+        let mut final_turn = message_completion("Azul.", 9, 2);
+        let new_reasoning =
+            json!({"type":"reasoning","encrypted_content":"novo-blob","content":[]});
+        final_turn.output.insert(0, new_reasoning.clone());
+        #[derive(Clone)]
+        struct Shared(std::sync::Arc<ScriptedClient>);
+        impl LlmClient for Shared {
+            fn stream_response(
+                &self,
+                request: &ResponsesRequest,
+                events: &mut dyn FnMut(StreamEvent<'_>),
+            ) -> Result<Completion, ClientError> {
+                self.0.stream_response(request, events)
+            }
+        }
+        let client = Shared(std::sync::Arc::new(ScriptedClient::new(vec![
+            Err(rejection),
+            Ok(final_turn),
+        ])));
+        let mut resumed = Agent::new(Box::new(client.clone()), agent_config(dir.path()));
+        resumed.set_session_store(store());
+        resumed
+            .resume(&resumed.saved_sessions().unwrap()[0], false)
+            .unwrap();
+        let mut ui = TestUi::default();
+        let result = resumed.run_turn("Qual era a cor?", &mut ui).unwrap();
+        assert_eq!(result.text, "Azul.");
+        assert_eq!(ui.notices.len(), 1);
+        assert!(ui.notices[0].contains("Reenviando"));
+        let requests = client.0.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].input[1], encrypted);
+        assert_eq!(
+            requests[1].input,
+            vec![
+                requests[0].input[0].clone(),
+                requests[0].input[2].clone(),
+                requests[0].input[3].clone()
+            ]
+        );
+        assert_eq!(resumed.stats().requests, 2);
+        drop(resumed);
+
+        let store = store();
+        let saved = store.open(&store.list().unwrap()[0]).unwrap();
+        assert!(!saved.history.contains(&encrypted));
+        assert!(saved.history.contains(&new_reasoning));
+    }
+
+    #[test]
+    fn sessao_retomada_completa_o_historico_sem_reexecutar_ferramentas() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = || SessionStore::new(dir.path().join("sessoes"), dir.path(), None).unwrap();
+        let make_agent = || {
+            let mut agent = Agent::new(
+                Box::new(ScriptedClient::new(vec![])),
+                agent_config(dir.path()),
+            );
+            agent.set_session_store(store());
+            agent
+        };
+        let mut agent = make_agent();
+        agent
+            .append_history(
+                vec![json!({"role":"user","content":"Crie um arquivo"})],
+                false,
+            )
+            .unwrap();
+        let completion = call_completion(
+            vec![
+                (
+                    "c1",
+                    "write",
+                    r#"{"path":"nao-repetir.txt","content":"oi"}"#,
+                ),
+                ("c2", "read", "{}"),
+            ],
+            true,
+        );
+        agent.stats.requests = 1;
+        agent.stats.cost_brl = 0.000175;
+        agent.append_history(completion.output, true).unwrap();
+        agent
+            .append_history(
+                vec![json!({"type":"function_call_output","call_id":"c2","output":"ok"})],
+                false,
+            )
+            .unwrap();
+        drop(agent);
+
+        let mut resumed = make_agent();
+        resumed
+            .resume(&resumed.saved_sessions().unwrap()[0], false)
+            .unwrap();
+        let input = resumed.build_request().input;
+        assert_eq!(input.len(), 6);
+        assert_eq!(input[1]["encrypted_content"], "criptografado");
+        assert_eq!(input[4]["call_id"], "c2");
+        assert_eq!(input[5]["call_id"], "c1");
+        assert!(
+            input[5]["output"]
+                .as_str()
+                .unwrap()
+                .contains("interrompida")
+        );
+        assert!(!dir.path().join("nao-repetir.txt").exists());
+        assert_eq!(resumed.stats().requests, 1);
+        assert!((resumed.stats().cost_brl - 0.000175).abs() < 1e-10);
+
+        resumed.reset();
+        assert!(resumed.history().is_empty());
+        assert_eq!(resumed.stats().requests, 0);
+        let stored = store();
+        let saved = stored.open(&stored.list().unwrap()[0]).unwrap();
+        assert_eq!(saved.history, input);
     }
 
     #[test]

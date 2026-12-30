@@ -1,14 +1,15 @@
-use std::io::{BufRead, IsTerminal};
+use std::io::{self, BufRead, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use rustyline::error::ReadlineError;
 
 use ninho::agent::{Agent, AgentConfig};
 use ninho::client::MaritacaClient;
 use ninho::config::{self, Config, ConfigOverrides, ReasoningEffort};
 use ninho::sanitize::sanitize_terminal;
+use ninho::sessions::{SessionEntry, SessionStore, clean_old};
 use ninho::ui::TerminalUi;
 use ninho::usage::{format_brl, format_int};
 
@@ -50,6 +51,17 @@ Preços (R$ por 1M de tokens, entrada/saída):
                   (S5, S5-nano, S5-br-sp e Sabiá 4) para ler, editar e executar comandos no seu projeto."
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    /// Continua a última sessão disponível desta pasta
+    #[arg(short = 'c', long = "continuar", conflicts_with = "resume_pick")]
+    resume_latest: bool,
+
+    /// Mostra as sessões desta pasta para escolher qual retomar
+    #[arg(long = "retomar")]
+    resume_pick: bool,
+
     /// Tarefa para executar e sair (modo não interativo)
     #[arg(short = 'p', long = "prompt", value_name = "TAREFA")]
     prompt: Option<String>,
@@ -79,10 +91,30 @@ struct Cli {
     base_url: Option<String>,
 }
 
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Gerencia as sessões salvas no computador
+    Sessoes {
+        /// Remove as sessões inativas há mais de 30 dias
+        #[arg(long = "limpar", required = true)]
+        clean: bool,
+    },
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let env = |key: &str| std::env::var(key).ok();
+    let session_root = config::config_dir(&env).map(|path| path.join("sessoes"));
+    if let Some(Command::Sessoes { clean: true }) = cli.command {
+        return match session_root.as_deref().map(clean_old).transpose() {
+            Ok(count) => {
+                println!("Sessões antigas removidas: {}.", count.unwrap_or(0));
+                ExitCode::SUCCESS
+            }
+            Err(e) => session_error(e),
+        };
+    }
 
     let overrides = ConfigOverrides {
         model: cli.model.clone(),
@@ -114,6 +146,33 @@ fn main() -> ExitCode {
     };
     let agent_config = AgentConfig::from_config(&config, cwd.clone());
     let mut agent = Agent::new(Box::new(client), agent_config);
+    if let Some(root) = session_root {
+        match SessionStore::new(root, &cwd, config.api_key) {
+            Ok(store) => agent.set_session_store(store),
+            Err(e) => return session_error(e),
+        }
+    }
+    if cli.resume_latest || cli.resume_pick {
+        let entries = match agent.saved_sessions() {
+            Ok(entries) => entries,
+            Err(e) => return session_error(e),
+        };
+        if entries.is_empty() {
+            return session_error("não há sessões disponíveis nesta pasta.");
+        }
+        let entry = if cli.resume_pick {
+            match pick_session(&entries) {
+                Ok(Some(entry)) => entry,
+                Ok(None) => return ExitCode::SUCCESS,
+                Err(e) => return session_error(e),
+            }
+        } else {
+            &entries[0]
+        };
+        if let Err(e) = agent.resume(entry, cli.model.is_some()) {
+            return session_error(e);
+        }
+    }
 
     if let Some(prompt) = cli.prompt {
         if prompt.trim().is_empty() {
@@ -138,6 +197,32 @@ fn main() -> ExitCode {
     }
 
     interactive(&mut agent, &env, &cwd)
+}
+
+fn session_error(error: impl std::fmt::Display) -> ExitCode {
+    eprintln!("erro de sessão: {}", sanitize_terminal(&error.to_string()));
+    ExitCode::from(1)
+}
+
+fn pick_session(entries: &[SessionEntry]) -> io::Result<Option<&SessionEntry>> {
+    eprintln!("Sessões desta pasta (mais recente primeiro):");
+    for (index, entry) in entries.iter().enumerate() {
+        eprintln!("  {}. {}", index + 1, sanitize_terminal(&entry.preview));
+    }
+    eprintln!("Digite o número da sessão (Enter cancela):");
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    let choice = line.trim();
+    if choice.is_empty() {
+        return Ok(None);
+    }
+    choice
+        .parse::<usize>()
+        .ok()
+        .and_then(|number| number.checked_sub(1))
+        .and_then(|index| entries.get(index))
+        .map(Some)
+        .ok_or_else(|| io::Error::other("número de sessão inválido."))
 }
 
 fn check_api_key(config: &Config, env: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {

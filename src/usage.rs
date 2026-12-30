@@ -67,7 +67,7 @@ pub fn pricing_for(model: &str) -> Option<Price> {
     Some(p)
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TokenUsage {
     pub input_tokens: u64,
     pub cached_tokens: u64,
