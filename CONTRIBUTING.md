@@ -16,12 +16,20 @@ cargo run --locked -- --help
 
 Os testes não precisam de uma conta da Maritaca nem de uma chave real. Quando testam o cliente HTTP, usam um servidor local; seu ambiente precisa permitir conexões de loopback.
 
-Antes de abrir um PR, rode as verificações de formatação, lint e testes que o CI também executa. Os comandos locais abaixo usam `--locked` para impedir alterações involuntárias no `Cargo.lock`; o CI padrão não exige essa opção.
+Antes de abrir um PR, rode o comando único de verificação, o mesmo que o CI executa:
+
+```sh
+sh scripts/verificar.sh
+```
+
+Ele roda formatação, checagem de tipos, lint, testes e build. Se preferir rodar cada etapa separadamente, os comandos locais abaixo usam `--locked` para impedir alterações involuntárias no `Cargo.lock`; o CI padrão não exige essa opção.
 
 ```sh
 cargo fmt --all -- --check
+cargo check --locked --all-targets
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
+cargo build --locked
 ```
 
 Se mexer nas dependências, mantenha `Cargo.lock` no PR e verifique `cargo +1.88.0 test --locked --all-targets` (instale essa versão via `rustup toolchain install 1.88.0`).
