@@ -18,10 +18,13 @@ use ninho::sessions::{
 use ninho::tui;
 use ninho::ui::TerminalUi;
 
+mod update;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "ninho",
     version,
+    args_conflicts_with_subcommands = true,
     about = "Agente de código no terminal para os modelos da Maritaca AI",
     long_about = "ninho é um agente de código de terminal que usa os modelos da Maritaca AI \
                   (S5, S5-nano, S5-br-sp e Sabiá 4) para ler, editar e executar comandos no seu projeto."
@@ -81,10 +84,28 @@ enum Command {
     },
     /// Gera um rascunho de issue para revisão, sem enviar nada
     RelatarErro,
+
+    /// Atualiza o ninho para a versão mais recente do GitHub Releases
+    Atualizar,
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if matches!(cli.comando, Some(Comando::Atualizar)) {
+        return match update::run() {
+            Ok(message) => {
+                println!("{message}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!(
+                    "erro ao atualizar: {}",
+                    sanitize_terminal(&error.to_string())
+                );
+                ExitCode::FAILURE
+            }
+        };
+    }
     let log_path = cli.log.clone().or_else(|| {
         std::env::var_os("NINHO_LOG")
             .filter(|v| !v.is_empty())

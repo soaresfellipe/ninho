@@ -14,6 +14,11 @@ allow = [
 crate = "foldhash@0.2.0"
 allow = ["Zlib"]
 
+[[licenses.exceptions]]
+# Licença permissiva do backend de descompressão dos ZIPs.
+crate = "zlib-rs@0.6.10"
+allow = ["Zlib"]
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"

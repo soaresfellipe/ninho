@@ -1,6 +1,6 @@
 [package]
 name = "ninho"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Agente de código no terminal para os modelos da Maritaca AI"
@@ -20,17 +20,20 @@ pulldown-cmark = { version = "0.13.6", default-features = false }
 ratatui = "0.30.1"
 regex = "1.13.2"
 reqwest = { version = "0.13.6", default-features = false, features = ["blocking", "json", "rustls", "system-proxy"] }
+semver = "1.0.28"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sha2 = "0.10.9"
+tempfile = "3.27.0"
 toml = "1.2.3"
 unicode-width = "0.2.2"
+zip = { version = "9.7.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.177"
 
 [dev-dependencies]
 criterion = { version = "0.7.0", default-features = false, features = ["cargo_bench_support"] }
-tempfile = "3.27.0"
 tiny_http = "0.12.2"
 
 [[bench]]
