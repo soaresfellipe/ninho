@@ -1,0 +1,10 @@
+{
+  "checks": [
+    {
+      "name": "ci-minimo",
+      "required": true
+    }
+  ],
+  "timeout_minutes": 10,
+  "poll_seconds": 20
+}

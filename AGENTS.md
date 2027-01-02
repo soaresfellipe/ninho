@@ -2,6 +2,13 @@
 
 O ninho é um CLI Rust (edição 2024, MSRV 1.88) para os modelos da Maritaca AI. [CONTRIBUTING.md](CONTRIBUTING.md) explica o fluxo de contribuição.
 
+## Padrão de código v1
+
+- **Nível de exposição:** 2 (interno ou de apoio; CLI open source, sem serviço no ar com receita ou tráfego pago).
+- **Verificação única:** `sh scripts/verificar.sh` (formatação, checagem de tipos, lint, testes e build). O mesmo comando roda no CI.
+- **Check final:** `gate`; vermelho não mergeia.
+- **Baseline de legado:** vazio — a `main` está verde em formatação, lint, testes e build; a catraca barra só problema novo.
+
 ## Comandos
 
 - Compilar: `cargo build --locked`
